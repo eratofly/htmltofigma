@@ -1,0 +1,328 @@
+import type { UINode, UIDocument, UIFill, UIEffect, Paint, Effect } from './types';
+import { loadAllFonts, resolveFontForNode, type FontLoadReport } from './font-loader';
+
+export interface RenderResult {
+  rootFrame: FrameNode;
+  nodeCount: number;
+  fontReport: FontLoadReport;
+  durationMs: number;
+}
+
+// ─── Утилиты ───
+
+function rgba(c: { r: number; g: number; b: number; a: number }): RGB {
+  return { r: c.r, g: c.g, b: c.b };
+}
+
+async function makeImagePaint(dataUrl: string): Promise<ImagePaint> {
+  const commaIdx = dataUrl.indexOf(',');
+  const isBase64 = dataUrl.startsWith('data:') && commaIdx > -1;
+
+  let bytes: Uint8Array;
+  if (isBase64) {
+    const b64 = dataUrl.slice(commaIdx + 1);
+    const binary = atob(b64);
+    bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  } else {
+    // URL — скачиваем через fetch (разрешён в manifest)
+    const res = await fetch(dataUrl);
+    const buf = await res.arrayBuffer();
+    bytes = new Uint8Array(buf);
+  }
+
+  const image = figma.createImage(bytes);
+  return { type: 'IMAGE', scaleMode: 'FILL', imageHash: image.hash };
+}
+
+function mapFills(fills: UIFill[], assets: Record<string, string>): Paint[] {
+  return fills
+    .filter(f => {
+      if (f.type === 'SOLID' && f.color) {
+        return f.color.a > 0 && (f.opacity ?? 1) > 0;
+      }
+      return true;
+    })
+    .map(f => {
+      if (f.type === 'SOLID') {
+        return {
+          type: 'SOLID' as const,
+          color: rgba(f.color),
+          opacity: f.color.a * (f.opacity ?? 1),
+        };
+      }
+      if (f.type === 'IMAGE') {
+        // Заполним асинхронно в buildNode
+        return { type: 'SOLID' as const, color: { r: 0.9, g: 0.9, b: 0.9 }, opacity: 1 };
+      }
+      return { type: 'SOLID' as const, color: { r: 1, g: 1, b: 1 }, opacity: 0 };
+    });
+}
+
+function mapEffects(effects: UIEffect[]): Effect[] {
+  return effects.map(e => {
+    if (e.type === 'DROP_SHADOW' || e.type === 'INNER_SHADOW') {
+      return {
+        type: e.type,
+        color: { ...rgba(e.color), a: e.color.a },
+        offset: e.offset,
+        radius: e.radius,
+        spread: e.spread || 0,
+        visible: true,
+        blendMode: 'NORMAL',
+      } as Effect;
+    }
+    return {
+      type: e.type,
+      radius: e.radius,
+      visible: true,
+    } as Effect;
+  });
+}
+
+// ─── Построение ноды ───
+
+async function buildNode(
+  node: UINode,
+  parent: (BaseNode & ChildrenMixin),
+  assets: Record<string, string>,
+  fontReport: FontLoadReport,
+  counters: { nodes: number }
+): Promise<SceneNode | null> {
+  if (!node.visible) return null;
+
+  counters.nodes++;
+
+  // ─── TEXT ───
+  if (node.type === 'TEXT') {
+    const text = figma.createText();
+    const ts = node.textStyle;
+    const font = resolveFontForNode(
+      { fontFamily: ts?.fontFamily, fontWeight: ts?.fontWeight, fontStyle: ts?.fontStyle },
+      fontReport
+    );
+
+    try {
+      text.fontName = { family: font.family, style: font.style };
+    } catch {
+      text.fontName = { family: 'Inter', style: 'Regular' };
+    }
+
+    text.characters = node.characters || '';
+    text.fontSize = ts?.fontSize || 16;
+
+    if (ts?.lineHeight && ts.lineHeight.unit === 'PIXELS' && ts.lineHeight.value) {
+      text.lineHeight = { value: ts.lineHeight.value, unit: 'PIXELS' };
+    } else if (ts?.lineHeight && ts.lineHeight.unit === 'PERCENT' && ts.lineHeight.value) {
+      text.lineHeight = { value: ts.lineHeight.value, unit: 'PERCENT' };
+    } else {
+      text.lineHeight = { unit: 'AUTO' };
+    }
+
+    if (ts?.letterSpacing) {
+      text.letterSpacing = { value: ts.letterSpacing, unit: 'PIXELS' };
+    }
+
+    text.textAlignHorizontal = ts?.textAlignHorizontal || 'LEFT';
+    text.textAlignVertical = ts?.textAlignVertical || 'TOP';
+
+    const solidFill = node.fills.find(f => f.type === 'SOLID');
+    if (solidFill && solidFill.type === 'SOLID') {
+      text.fills = [{ type: 'SOLID', color: rgba(solidFill.color), opacity: solidFill.color.a }];
+    }
+
+    text.x = node.x;
+    text.y = node.y;
+    text.resize(Math.max(1, node.width), Math.max(1, node.height));
+    text.name = node.name;
+    text.opacity = node.opacity;
+
+    parent.appendChild(text);
+    applyLayoutSizing(text, node);
+    return text;
+  }
+
+  // ─── IMAGE ───
+  if (node.type === 'IMAGE' && node.imageRef) {
+    const rect = figma.createRectangle();
+    rect.x = node.x;
+    rect.y = node.y;
+    rect.resize(Math.max(1, node.width), Math.max(1, node.height));
+    rect.name = node.name;
+    rect.opacity = node.opacity;
+    applyCorners(rect, node.cornerRadius);
+
+    const dataUrl = assets[node.imageRef];
+    if (dataUrl) {
+      try {
+        const paint = await makeImagePaint(dataUrl);
+        rect.fills = [paint];
+      } catch (e) {
+        console.warn('Image failed', node.imageRef, e);
+        rect.fills = [{ type: 'SOLID', color: { r: 0.9, g: 0.9, b: 0.9 } }];
+      }
+    } else {
+      rect.fills = [{ type: 'SOLID', color: { r: 0.95, g: 0.95, b: 0.95 } }];
+    }
+
+    parent.appendChild(rect);
+    applyLayoutSizing(rect, node);
+    return rect;
+  }
+
+  // ─── FRAME / GROUP ───
+  const frame = figma.createFrame();
+  frame.x = node.x;
+  frame.y = node.y;
+  frame.resize(Math.max(1, node.width), Math.max(1, node.height));
+  frame.name = node.name;
+  frame.opacity = node.opacity;
+  frame.rotation = node.rotation || 0;
+  frame.clipsContent = node.clipsContent;
+
+  // Fills (с асинхронной подгрузкой картинок)
+  const paints = mapFills(node.fills, assets);
+  frame.fills = paints;
+  for (let i = 0; i < node.fills.length; i++) {
+    const f = node.fills[i];
+    if (f.type === 'IMAGE' && assets[f.imageRef]) {
+      try {
+        paints[i] = await makeImagePaint(assets[f.imageRef]);
+      } catch {}
+    }
+  }
+  frame.fills = paints;
+
+  // Strokes
+  if (node.strokes.length > 0) {
+    const s = node.strokes[0];
+    frame.strokes = [{ type: 'SOLID', color: rgba(s.color), opacity: s.color.a }];
+    frame.strokeWeight = s.weight;
+    frame.strokeAlign = s.align;
+  } else {
+    frame.strokes = [];
+  }
+
+  // Effects
+  frame.effects = mapEffects(node.effects);
+
+  // Corners
+  applyCorners(frame, node.cornerRadius);
+
+  // Auto Layout
+  if (node.layoutMode !== 'NONE') {
+    frame.layoutMode = node.layoutMode;
+    frame.primaryAxisAlignItems = node.primaryAxisAlign === 'SPACE_BETWEEN'
+      ? 'SPACE_BETWEEN'
+      : node.primaryAxisAlign;
+    frame.counterAxisAlignItems = node.counterAxisAlign;
+    frame.itemSpacing = node.itemSpacing;
+    frame.paddingTop = node.padding.top;
+    frame.paddingRight = node.padding.right;
+    frame.paddingBottom = node.padding.bottom;
+    frame.paddingLeft = node.padding.left;
+  }
+
+  parent.appendChild(frame);
+
+  // Дети
+  for (const child of node.children) {
+    const childNode = await buildNode(child, frame, assets, fontReport, counters);
+    if (childNode && node.layoutMode !== 'NONE') {
+      applyLayoutSizing(childNode, child);
+      if (child.layoutPositioning === 'ABSOLUTE' && 'layoutPositioning' in childNode) {
+        (childNode as any).layoutPositioning = 'ABSOLUTE';
+      }
+    }
+  }
+
+  applyLayoutSizing(frame, node);
+  return frame;
+}
+
+function applyCorners(node: RectangleNode | FrameNode, r: [number, number, number, number]): void {
+  if (r[0] === r[1] && r[1] === r[2] && r[2] === r[3]) {
+    node.cornerRadius = r[0];
+  } else {
+    node.topLeftRadius = r[0];
+    node.topRightRadius = r[1];
+    node.bottomRightRadius = r[2];
+    node.bottomLeftRadius = r[3];
+  }
+}
+
+function applyLayoutSizing(node: SceneNode, ir: UINode): void {
+  if ('layoutSizingHorizontal' in node) {
+    (node as any).layoutSizingHorizontal = ir.layoutSizingH;
+    (node as any).layoutSizingVertical = ir.layoutSizingV;
+  }
+}
+
+// ─── Публичный API ───
+
+export async function renderDocument(doc: UIDocument): Promise<RenderResult> {
+  const start = Date.now();
+  const counters = { nodes: 0 };
+
+  figma.notify('⏳ Загружаю шрифты…');
+  const fontReport = await loadAllFonts(doc);
+
+  figma.notify(`⏳ Рендерю ${doc.stats.nodeCount} нод…`);
+
+  // Корневой фрейм = viewport страницы
+  const root = figma.createFrame();
+  root.name = `📄 ${safeHostname(doc.url)} @ ${doc.viewportWidth}×${doc.viewportHeight}`;
+  root.resize(doc.viewportWidth, doc.viewportHeight);
+  root.fills = [{ type: 'SOLID', color: { r: 1, g: 1, b: 1 } }];
+  root.clipsContent = true;
+  root.layoutMode = 'NONE';
+
+  figma.currentPage.appendChild(root);
+
+  await buildNode(doc.root, root, doc.assets, fontReport, counters);
+
+  // Рендерим детей корневого фрейма на сам root, а не во вложенный фрейм
+  // (чтобы избежать двойной обёртки)
+  const inner = root.children[0] as FrameNode;
+  if (inner && inner.type === 'FRAME') {
+    // Переносим детей inner в root
+    while (inner.children.length > 0) {
+      const child = inner.children[0];
+      child.x = inner.x + child.x;
+      child.y = inner.y + child.y;
+      root.appendChild(child);
+    }
+    root.remove();
+    // Пересоздаём root как контейнер
+    const newRoot = figma.createFrame();
+    newRoot.name = root.name;
+    newRoot.resize(doc.viewportWidth, doc.viewportHeight);
+    newRoot.fills = [{ type: 'SOLID', color: { r: 1, g: 1, b: 1 } }];
+    newRoot.clipsContent = true;
+    figma.currentPage.appendChild(newRoot);
+    while (figma.currentPage.children.length > 1) {
+      const c = figma.currentPage.children.find(n => n !== newRoot);
+      if (c) newRoot.appendChild(c);
+    }
+    figma.viewport.scrollAndZoomIntoView([newRoot]);
+
+    return {
+      rootFrame: newRoot,
+      nodeCount: counters.nodes,
+      fontReport,
+      durationMs: Date.now() - start,
+    };
+  }
+
+  figma.viewport.scrollAndZoomIntoView([root]);
+  return {
+    rootFrame: root,
+    nodeCount: counters.nodes,
+    fontReport,
+    durationMs: Date.now() - start,
+  };
+}
+
+function safeHostname(url: string): string {
+  try { return new URL(url).hostname; } catch { return 'page'; }
+}

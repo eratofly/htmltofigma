@@ -1,0 +1,16 @@
+{
+  "name": "HTML to Figma",
+  "id": "html2figma-mvp",
+  "api": "1.0.0",
+  "main": "dist/code.js",
+  "ui": "dist/ui.html",
+  "editorType": ["figma"],
+  "capabilities": [],
+  "permissions": [],
+  "networkAccess": {
+    "allowedDomains": [
+      "https://your-relay.example.com"
+    ],
+    "reasoning": "Fetches captured IR documents from relay server"
+  }
+}
