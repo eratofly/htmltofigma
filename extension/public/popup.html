@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<title>HTML2Figma</title>
+<style>
+  body{width:304px;margin:20px;font:14px/1.45 system-ui;color:#191a26}
+  h1{font-size:21px;letter-spacing:-.7px;margin:0 0 16px}
+  select,button{box-sizing:border-box;width:100%;padding:11px;border:1px solid #dedde7;border-radius:9px;font:inherit;background:white;color:inherit}
+  button{font-weight:600;cursor:pointer;margin-top:8px}
+  #capture{background:#5639dc;color:white;border-color:transparent}
+  button:hover{filter:brightness(.93)}
+  :disabled{opacity:.55;cursor:wait}
+  p{color:#626173;font-size:13px;margin:14px 0 4px}
+  #status{color:#383451;white-space:pre-line}
+</style>
+<h1>HTML2Figma</h1>
+<select id="mode" aria-label="Область захвата">
+  <option value="full">Вся страница</option>
+  <option value="viewport">Видимая область</option>
+</select>
+<button id="capture">Захватить страницу</button>
+<p id="status" role="status">Оставьте это окно открытым до завершения захвата.</p>
+<section hidden>
+  <button id="copy">Скопировать JSON</button>
+  <button id="save">Скачать JSON</button>
+  <p>В плагине Figma откройте «Вставить JSON» и вставьте скопированный текст.</p>
+</section>
+<p>Обработка локальная. JSON может содержать личные данные со страницы.</p>
+<script type="module" src="popup.js"></script>
+</html>

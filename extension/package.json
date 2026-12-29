@@ -1,0 +1,16 @@
+{
+  "name": "htmltofigma-extension",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc --noEmit && node build.mjs",
+    "test": "npm run build && node --test tests/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=22.18"
+  },
+  "devDependencies": {
+    "jsdom": "25.0.1",
+    "typescript": "7.1.2"
+  }
+}

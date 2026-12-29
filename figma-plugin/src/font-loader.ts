@@ -1,29 +1,22 @@
 import type { UIDocument } from './types';
 
 export interface FontLoadReport {
-  loaded: Array<{ family: string; style: string }>;
+  loaded: FontName[];
   missing: Array<{ family: string; style: string; fallback: string }>;
   resolved: Record<string, { family: string; style: string }>;
 }
 
-const FIGMA_STYLE_MAP: Record<number, string> = {
-  100: 'Thin', 200: 'Extra Light', 300: 'Light',
-  400: 'Regular', 500: 'Medium', 600: 'Semi Bold',
-  700: 'Bold', 800: 'Extra Bold', 900: 'Black',
-};
+const weights = ['thin','extralight','light','regular','medium','semibold','bold','extrabold','black'];
+const normalize = (s:string) => s.toLowerCase().replace(/[\s_-]/g, '');
+const italic = (s:string) => /italic|oblique/i.test(s);
+const key = (family:string, weight:number, slanted:boolean) => JSON.stringify([family,weight,slanted]);
 
-function weightToStyle(weight: number, italic: boolean): string {
-  const base = FIGMA_STYLE_MAP[weight] || 'Regular';
-  return italic ? `${base} Italic` : base;
-}
-
-async function tryLoadFont(family: string, style: string): Promise<boolean> {
-  try {
-    await figma.loadFontAsync({ family, style });
-    return true;
-  } catch {
-    return false;
-  }
+function distance(font:FontName, weight:number, slanted:boolean) {
+  const name = normalize(font.style).replace(/italic|oblique/g,'').replace('demibold','semibold')
+    .replace('ultralight','extralight').replace('heavy','black');
+  const index = weights.indexOf(name || 'regular');
+  const actual = index < 0 ? 400 : (index+1)*100;
+  return Math.abs(weight-actual) + (italic(font.style) === slanted ? 0 : 1000) + (index < 0 ? 50 : 0);
 }
 
 function styleScore(style: string, weight: number, italic: boolean): number {
@@ -67,8 +60,12 @@ export async function loadAllFonts(doc: UIDocument): Promise<FontLoadReport> {
       report.resolved[key] = { family: 'Inter', style: 'Regular' };
       report.resolved[`${font.family}|${weightToStyle(font.weight, italic)}`] = { family: 'Inter', style: 'Regular' };
     }
+    report.resolved.set(id,selected);
+    report.loaded.push(selected);
+    if (normalize(selected.family)!==normalize(font.family) || distance(selected,font.weight,slanted)>0) {
+      report.missing.push({family:font.family,style:font.style,fallback:selected.family+' '+selected.style});
+    }
   }
-
   return report;
 }
 

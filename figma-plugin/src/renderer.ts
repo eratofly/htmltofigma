@@ -21,9 +21,7 @@ async function makeImagePaint(dataUrl: string): Promise<ImagePaint> {
   let bytes: Uint8Array;
   if (isBase64) {
     const b64 = dataUrl.slice(commaIdx + 1);
-    const binary = atob(b64);
-    bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    bytes = figma.base64Decode(b64);
   } else {
     // URL — скачиваем через fetch (разрешён в manifest)
     const res = await fetch(dataUrl);
@@ -93,6 +91,23 @@ async function buildNode(
 
   counters.nodes++;
 
+  if (node.type === 'VECTOR' && node.svg) {
+    try {
+      const icon = figma.createNodeFromSvg(node.svg);
+      parent.appendChild(icon);
+      icon.name = node.name;
+      icon.x = node.x;
+      icon.y = node.y;
+      icon.opacity = node.opacity;
+      icon.resize(Math.max(1,node.width),Math.max(1,node.height));
+      applyLayoutSizing(icon,node);
+      return icon;
+    } catch (error) {
+      console.warn('SVG import failed',node.name,error);
+      return null;
+    }
+  }
+
   // ─── TEXT ───
   if (node.type === 'TEXT') {
     const text = figma.createText();
@@ -131,9 +146,20 @@ async function buildNode(
       text.fills = [{ type: 'SOLID', color: rgba(solidFill.color), opacity: solidFill.color.a }];
     }
 
-    text.x = node.x;
+    // Measure using the actual Figma font. Even a fractional width difference
+    // can wrap the last digit of a browser line in a fixed-size text layer.
+    const lineHeight = ts?.lineHeight?.unit === 'PIXELS' ? ts.lineHeight.value : ts?.fontSize;
+    const single = !text.characters.includes('\n') && lineHeight && node.height <= lineHeight * 1.25;
+    let width = node.width;
+    if (node.measuredLines || single) {
+      text.textAutoResize = 'WIDTH_AND_HEIGHT';
+      width = Math.max(width, Math.ceil(text.width + 0.1));
+    }
+    const offset = text.textAlignHorizontal === 'CENTER' ? 0.5 : text.textAlignHorizontal === 'RIGHT' ? 1 : 0;
+    text.x = node.x - (width - node.width) * offset;
     text.y = node.y;
-    text.resize(Math.max(1, node.width), Math.max(1, node.height));
+    text.textAutoResize = 'NONE';
+    text.resize(Math.max(1, width), Math.max(1, node.height));
     text.name = node.name;
     text.opacity = node.opacity;
 
@@ -187,7 +213,7 @@ async function buildNode(
     const f = node.fills[i];
     if (f.type === 'IMAGE' && assets[f.imageRef]) {
       try {
-        paints[i] = await makeImagePaint(assets[f.imageRef]);
+        paints[i] = { ...await makeImagePaint(assets[f.imageRef]), scaleMode: f.scaleMode };
       } catch {}
     }
   }
@@ -266,7 +292,7 @@ function applyLayoutSizing(node: SceneNode, ir: UINode): void {
 
 // ─── Публичный API ───
 
-export async function renderDocument(doc: UIDocument): Promise<RenderResult> {
+export async function renderDocument(doc: UIDocument, previous?: FrameNode): Promise<RenderResult> {
   const start = Date.now();
   const counters = { nodes: 0 };
 
@@ -276,24 +302,35 @@ export async function renderDocument(doc: UIDocument): Promise<RenderResult> {
   figma.notify(`⏳ Рендерю ${doc.stats.nodeCount} нод…`);
 
   // Корневой фрейм = viewport страницы
+  const page = figma.currentPage;
+  const rightmost = page.children.reduce<SceneNode | undefined>((right,node) =>
+    !right || node.x + node.width > right.x + right.width ? node : right, undefined);
   const root = figma.createFrame();
-  root.name = `📄 ${safeHostname(doc.url)} @ ${doc.viewportWidth}×${doc.viewportHeight}`;
-  root.resize(doc.viewportWidth, doc.viewportHeight);
-  root.fills = [{ type: 'SOLID', color: { r: 1, g: 1, b: 1 } }];
-  root.clipsContent = true;
-  root.layoutMode = 'NONE';
+  try {
+    root.setPluginData('html2figma','1');
+    root.x = previous ? previous.x : rightmost ? rightmost.x + rightmost.width + 120 : 0;
+    root.y = previous ? previous.y : rightmost ? rightmost.y : 0;
+    root.name = `📄 ${safeHostname(doc.url)} @ ${doc.viewportWidth}×${doc.viewportHeight}`;
+    root.resize(doc.viewportWidth, doc.viewportHeight);
+    root.fills = [{ type: 'SOLID', color: { r: 1, g: 1, b: 1 } }];
+    root.clipsContent = true;
+    root.layoutMode = 'NONE';
 
-  figma.currentPage.appendChild(root);
+    if (previous) page.insertChild(page.children.indexOf(previous),root);
+    else page.appendChild(root);
 
-  await buildNode(doc.root, root, doc.assets, fontReport, counters);
+    await buildNode(doc.root, root, doc.assets, fontReport, counters);
 
-  figma.viewport.scrollAndZoomIntoView([root]);
-  return {
-    rootFrame: root,
-    nodeCount: counters.nodes,
-    fontReport,
-    durationMs: Date.now() - start,
-  };
+    return {
+      rootFrame: root,
+      nodeCount: counters.nodes,
+      fontReport,
+      durationMs: Date.now() - start,
+    };
+  } catch (error) {
+    if (!root.removed) root.remove();
+    throw error;
+  }
 }
 
 function safeHostname(url: string): string {
