@@ -3,6 +3,7 @@ import type { UIDocument } from './types';
 export interface FontLoadReport {
   loaded: Array<{ family: string; style: string }>;
   missing: Array<{ family: string; style: string; fallback: string }>;
+  resolved: Record<string, { family: string; style: string }>;
 }
 
 const FIGMA_STYLE_MAP: Record<number, string> = {
@@ -25,9 +26,21 @@ async function tryLoadFont(family: string, style: string): Promise<boolean> {
   }
 }
 
+function styleScore(style: string, weight: number, italic: boolean): number {
+  const wanted = weightToStyle(weight, italic).toLowerCase();
+  const value = style.toLowerCase();
+  if (value === wanted) return 100;
+  if (value.replace(/\s+italic$/, '') === wanted.replace(/\s+italic$/, '')) return italic === /italic/.test(value) ? 80 : 60;
+  if (italic === /italic/.test(value)) return 20;
+  return 0;
+}
+
 export async function loadAllFonts(doc: UIDocument): Promise<FontLoadReport> {
-  const report: FontLoadReport = { loaded: [], missing: [] };
+  const report: FontLoadReport = { loaded: [], missing: [], resolved: {} };
   const seen = new Set<string>();
+  // listAvailableFontsAsync lets us accept fonts whose Figma style name differs
+  // from the CSS name (for example "Book" instead of "Regular").
+  const available = await figma.listAvailableFontsAsync();
 
   // Всегда грузим Inter Regular как фолбечик
   await figma.loadFontAsync({ family: 'Inter', style: 'Regular' });
@@ -37,24 +50,22 @@ export async function loadAllFonts(doc: UIDocument): Promise<FontLoadReport> {
     if (seen.has(key)) continue;
     seen.add(key);
 
-    const loaded = await tryLoadFont(font.family, font.style);
-    if (loaded) {
-      report.loaded.push({ family: font.family, style: font.style });
+    const familyFonts = available.filter(item => item.fontName.family.toLowerCase() === font.family.toLowerCase());
+    const italic = /italic|oblique/i.test(font.style);
+    const candidate = familyFonts
+      .map(item => ({ item, score: styleScore(item.fontName.style, font.weight, italic) }))
+      .sort((a, b) => b.score - a.score)[0];
+    const requested = { family: font.family, style: font.style };
+    const target = candidate && candidate.score > 0 ? candidate.item.fontName : requested;
+    if (await tryLoadFont(target.family, target.style)) {
+      report.loaded.push(target);
+      report.resolved[key] = target;
+      report.resolved[`${font.family}|${weightToStyle(font.weight, italic)}`] = target;
     } else {
-      // Пробуем другие варианты style для этой гарнитуры
-      const altStyle = weightToStyle(font.weight, /italic/i.test(font.style));
-      const altLoaded = await tryLoadFont(font.family, altStyle);
-      if (altLoaded) {
-        report.loaded.push({ family: font.family, style: altStyle });
-      } else {
-        // Фолбечик на Inter
-        await figma.loadFontAsync({ family: 'Inter', style: 'Regular' });
-        report.missing.push({
-          family: font.family,
-          style: font.style,
-          fallback: 'Inter',
-        });
-      }
+      await figma.loadFontAsync({ family: 'Inter', style: 'Regular' });
+      report.missing.push({ family: font.family, style: font.style, fallback: 'Inter' });
+      report.resolved[key] = { family: 'Inter', style: 'Regular' };
+      report.resolved[`${font.family}|${weightToStyle(font.weight, italic)}`] = { family: 'Inter', style: 'Regular' };
     }
   }
 
@@ -69,9 +80,6 @@ export function resolveFontForNode(
   const weight = node.fontWeight || 400;
   const italic = node.fontStyle === 'ITALIC';
 
-  const wasMissing = report.missing.some(m => m.family === family);
-  if (wasMissing) {
-    return { family: 'Inter', style: weightToStyle(weight, italic) === 'Regular' ? 'Regular' : weightToStyle(weight, false) };
-  }
-  return { family, style: weightToStyle(weight, italic) };
+  const key = `${family}|${weightToStyle(weight, italic)}`;
+  return report.resolved[key] || { family, style: weightToStyle(weight, italic) };
 }
