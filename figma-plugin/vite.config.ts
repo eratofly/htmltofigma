@@ -1,10 +1,10 @@
 import { defineConfig } from 'vite';
-import { viteSingleFile } from 'vite-plugin-singlefile';
 import { resolve } from 'path';
 
 export default defineConfig({
+  root: resolve(__dirname, 'src'),
   build: {
-    outDir: 'dist',
+    outDir: resolve(__dirname, 'dist'),
     emptyOutDir: true,
     rollupOptions: {
       input: {
@@ -12,10 +12,9 @@ export default defineConfig({
         ui: resolve(__dirname, 'src/ui.html'),
       },
       output: {
-        entryFileNames: '[name].js',
+        entryFileNames: ({ name }) => name === 'code' ? 'code.js' : `${name}.js`,
         assetFileNames: '[name].[ext]',
       },
     },
   },
-  plugins: [viteSingleFile()],
 });

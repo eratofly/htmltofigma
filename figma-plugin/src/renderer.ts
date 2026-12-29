@@ -1,4 +1,4 @@
-import type { UINode, UIDocument, UIFill, UIEffect, Paint, Effect } from './types';
+import type { UINode, UIDocument, UIFill, UIEffect } from './types';
 import { loadAllFonts, resolveFontForNode, type FontLoadReport } from './font-loader';
 
 export interface RenderResult {
@@ -215,7 +215,7 @@ async function buildNode(
     frame.primaryAxisAlignItems = node.primaryAxisAlign === 'SPACE_BETWEEN'
       ? 'SPACE_BETWEEN'
       : node.primaryAxisAlign;
-    frame.counterAxisAlignItems = node.counterAxisAlign;
+    frame.counterAxisAlignItems = node.counterAxisAlign === 'SPACE_BETWEEN' ? 'MIN' : node.counterAxisAlign;
     frame.itemSpacing = node.itemSpacing;
     frame.paddingTop = node.padding.top;
     frame.paddingRight = node.padding.right;
@@ -227,13 +227,7 @@ async function buildNode(
 
   // Дети
   for (const child of node.children) {
-    const childNode = await buildNode(child, frame, assets, fontReport, counters);
-    if (childNode && node.layoutMode !== 'NONE') {
-      applyLayoutSizing(childNode, child);
-      if (child.layoutPositioning === 'ABSOLUTE' && 'layoutPositioning' in childNode) {
-        (childNode as any).layoutPositioning = 'ABSOLUTE';
-      }
-    }
+    await buildNode(child, frame, assets, fontReport, counters);
   }
 
   applyLayoutSizing(frame, node);
@@ -252,10 +246,22 @@ function applyCorners(node: RectangleNode | FrameNode, r: [number, number, numbe
 }
 
 function applyLayoutSizing(node: SceneNode, ir: UINode): void {
-  if ('layoutSizingHorizontal' in node) {
-    (node as any).layoutSizingHorizontal = ir.layoutSizingH;
-    (node as any).layoutSizingVertical = ir.layoutSizingV;
+  if (!('layoutSizingHorizontal' in node)) return;
+  const parent = node.parent;
+  const autoLayout = parent?.type === 'FRAME' &&
+    (parent.layoutMode === 'HORIZONTAL' || parent.layoutMode === 'VERTICAL');
+  if (autoLayout && ir.layoutPositioning === 'ABSOLUTE') {
+    node.layoutPositioning = 'ABSOLUTE';
   }
+  const canFill = autoLayout && node.layoutPositioning !== 'ABSOLUTE';
+  const canHug = node.type === 'TEXT' || (node.type === 'FRAME' && node.layoutMode !== 'NONE');
+  const sizing = (mode: UINode['layoutSizingH']) => {
+    if (mode === 'FILL' && canFill) return 'FILL';
+    if (mode === 'HUG' && canHug) return 'HUG';
+    return 'FIXED';
+  };
+  node.layoutSizingHorizontal = sizing(ir.layoutSizingH);
+  node.layoutSizingVertical = sizing(ir.layoutSizingV);
 }
 
 // ─── Публичный API ───
@@ -280,39 +286,6 @@ export async function renderDocument(doc: UIDocument): Promise<RenderResult> {
   figma.currentPage.appendChild(root);
 
   await buildNode(doc.root, root, doc.assets, fontReport, counters);
-
-  // Рендерим детей корневого фрейма на сам root, а не во вложенный фрейм
-  // (чтобы избежать двойной обёртки)
-  const inner = root.children[0] as FrameNode;
-  if (inner && inner.type === 'FRAME') {
-    // Переносим детей inner в root
-    while (inner.children.length > 0) {
-      const child = inner.children[0];
-      child.x = inner.x + child.x;
-      child.y = inner.y + child.y;
-      root.appendChild(child);
-    }
-    root.remove();
-    // Пересоздаём root как контейнер
-    const newRoot = figma.createFrame();
-    newRoot.name = root.name;
-    newRoot.resize(doc.viewportWidth, doc.viewportHeight);
-    newRoot.fills = [{ type: 'SOLID', color: { r: 1, g: 1, b: 1 } }];
-    newRoot.clipsContent = true;
-    figma.currentPage.appendChild(newRoot);
-    while (figma.currentPage.children.length > 1) {
-      const c = figma.currentPage.children.find(n => n !== newRoot);
-      if (c) newRoot.appendChild(c);
-    }
-    figma.viewport.scrollAndZoomIntoView([newRoot]);
-
-    return {
-      rootFrame: newRoot,
-      nodeCount: counters.nodes,
-      fontReport,
-      durationMs: Date.now() - start,
-    };
-  }
 
   figma.viewport.scrollAndZoomIntoView([root]);
   return {

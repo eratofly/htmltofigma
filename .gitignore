@@ -1,0 +1,4 @@
+.openidea
+/figma-plugin/dist/
+/figma-plugin/node_modules/
+/figma-plugin/bun.lock

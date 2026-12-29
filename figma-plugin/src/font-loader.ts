@@ -42,7 +42,7 @@ export async function loadAllFonts(doc: UIDocument): Promise<FontLoadReport> {
       report.loaded.push({ family: font.family, style: font.style });
     } else {
       // Пробуем другие варианты style для этой гарнитуры
-      const altStyle = weightToStyle(font.weight, font.fontStyle === 'ITALIC');
+      const altStyle = weightToStyle(font.weight, /italic/i.test(font.style));
       const altLoaded = await tryLoadFont(font.family, altStyle);
       if (altLoaded) {
         report.loaded.push({ family: font.family, style: altStyle });
