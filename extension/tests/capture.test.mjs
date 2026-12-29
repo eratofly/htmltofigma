@@ -122,3 +122,61 @@ test('fixed height app expands scroll pane and all clipping ancestors',async()=>
   assert.equal(pane.scrollTop,300)
   assert.equal((await run(false)).doc.viewportHeight,768)
 })
+
+test('fixed banner survives removal while scrolling and overlays the page', async()=>{
+  const run = page('<div id="banner" style="position:fixed;z-index:10"></div><main></main>', w=>{
+    w.scrollTo = ({top})=>{
+      w.scrollY = top
+      w.document.getElementById('banner')?.remove()
+    }
+  })
+  const {doc} = await run(true)
+  assert.equal(doc.root.children.at(-1).name,'banner')
+  assert.equal(doc.root.children[0].children.length,1)
+  assert.equal(doc.stats.nodeCount,4)
+})
+
+test('inline icons resolve sprite symbols and remove active content',async()=>{
+  const {doc} = await page(`<svg style="display:none"><symbol id="logo"><path d="M0 0L8 8" onclick="alert(1)"/></symbol></svg>
+    <svg aria-label="Logo"><use href="#logo"/></svg>`)(false)
+  const icon = doc.root.children[0].children[0]
+  assert.equal(icon.type,'VECTOR')
+  assert.match(icon.svg,/M0 0L8 8/)
+  assert.doesNotMatch(icon.svg,/onclick|<use/)
+  assert.equal(icon.name,'Logo')
+})
+
+test('measured flex padding and fallback font list are preserved',async()=>{
+  const {doc} = await page(`<div style="font-family:Brand,Arial,sans-serif;font-size:16px;display:flex;flex-direction:row;flex-wrap:nowrap;padding:10px;column-gap:8px">Hi</div>`)(false)
+  const frame = doc.root.children[0].children[0]
+  assert.equal(frame.padding.left,10)
+  assert.equal(frame.itemSpacing,8)
+  assert.equal(frame.layoutMode,'HORIZONTAL')
+  assert.equal(doc.fonts[0].fallbacks[0],'Arial')
+})
+
+test('weather label keeps the line break measured in the browser',async()=>{
+  const run = page('<div style="font-size:16px;line-height:20px">Магнитное поле</div>',w=>{
+    const rect = i=>new w.DOMRect(30,60+i*20,80,20)
+    w.Range.prototype.getClientRects = ()=>[rect(0),rect(1)]
+    w.Range.prototype.getBoundingClientRect = function(){
+      return this.endOffset-this.startOffset===1 ? rect(this.startOffset>=10?1:0) : new w.DOMRect(30,60,80,40)
+    }
+  })
+  const {doc} = await run(false)
+  const label = doc.root.children[0].children[0].children[0]
+  assert.equal(label.characters,'Магнитное\nполе')
+  assert.equal(label.measuredLines,true)
+})
+
+test('icon font is exported as pixels instead of a private-use character',async()=>{
+  const run=page('<div style="font-size:16px">&#xe001;</div>',w=>{
+    w.HTMLCanvasElement.prototype.getContext = ()=>({scale(){},fillText(){},drawImage(){}})
+    w.HTMLCanvasElement.prototype.toDataURL = ()=>'data:image/png;base64,AAAA'
+  })
+  const {doc} = await run(false)
+  const icon = doc.root.children[0].children[0].children[0]
+  assert.equal(icon.type,'IMAGE')
+  assert.equal(doc.stats.imageCount,1)
+  assert.equal(doc.stats.textCount,0)
+})

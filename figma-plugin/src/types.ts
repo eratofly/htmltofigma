@@ -63,14 +63,17 @@ export interface UINode {
   layoutSizingV: LayoutSizing;
   layoutPositioning: LayoutPositioning;
   characters?: string;
+  measuredLines?: boolean;
   textStyle?: UITextStyle;
   imageRef?: string;
   vectorPath?: string;
+  svg?: string;
   children: UINode[];
   meta?: { tagName?: string; className?: string; htmlId?: string };
 }
 
 export interface UIFontEntry {
+  fallbacks?: string[];
   family: string;
   style: string;
   weight: number;

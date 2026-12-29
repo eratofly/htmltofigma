@@ -25,6 +25,8 @@
     .panel { display: none; }
     .panel.active { display: block; }
 
+    select { width:100%; margin:6px 0 14px; padding:8px; color:inherit;
+      background:var(--figma-color-bg-secondary); border:1px solid var(--figma-color-border); border-radius:4px; }
     textarea {
       width: 100%; min-height: 180px; padding: 8px;
       font-family: 'SF Mono', Menlo, monospace; font-size: 11px;
@@ -79,6 +81,10 @@
     <button class="tab" data-tab="relay">Из Relay</button>
   </div>
 
+  <label for="destination">Размещение на текущей странице</label>
+  <select id="destination">
+    <option value="">Добавить новый фрейм справа</option>
+  </select>
   <div class="panel active" id="panel-paste">
     <textarea id="json-input" placeholder='Вставьте UIDocument JSON сюда...&#10;&#10;{"version":"1.0","root":{...},"assets":{},"fonts":[]}'></textarea>
     <button id="btn-render-json">Рендерить</button>
@@ -135,7 +141,7 @@
       }
       showStatus('Рендерю…', 'info');
       $('#btn-render-json').disabled = true;
-      parent.postMessage({ pluginMessage: { type: 'RENDER_JSON', doc: json } }, '*');
+      parent.postMessage({ pluginMessage: { type: 'RENDER_JSON', replaceId: $('#destination').value, doc: json } }, '*');
     });
 
     $('#btn-fetch-relay').addEventListener('click', () => {
@@ -150,6 +156,12 @@
       const msg = event.data.pluginMessage;
       if (!msg) return;
 
+      if (msg.type === 'TARGETS') {
+        const select = $('#destination');
+        select.options.length = 1;
+        for (const item of msg.items) select.add(new Option('Заменить · ' + item.label, item.id));
+      }
+
       if (msg.type === 'STATUS') {
         showStatus(msg.message, 'info');
       }
@@ -157,7 +169,7 @@
       if (msg.type === 'RELAY_OK') {
         $('#json-input').value = JSON.stringify(msg.doc, null, 2);
         showStatus('Загружено. Рендерю…', 'info');
-        parent.postMessage({ pluginMessage: { type: 'RENDER_JSON', doc: msg.doc } }, '*');
+        parent.postMessage({ pluginMessage: { type: 'RENDER_JSON', replaceId: $('#destination').value, doc: msg.doc } }, '*');
       }
 
       if (msg.type === 'DONE') {
@@ -185,6 +197,7 @@
         $('#btn-fetch-relay').disabled = false;
       }
     };
+    parent.postMessage({pluginMessage:{type:'GET_TARGETS'}}, '*');
   </script>
 </body>
 </html>
