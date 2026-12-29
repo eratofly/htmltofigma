@@ -2,3 +2,5 @@
 /figma-plugin/dist/
 /figma-plugin/node_modules/
 /figma-plugin/bun.lock
+/extension/dist/
+/extension/node_modules
