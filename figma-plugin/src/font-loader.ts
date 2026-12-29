@@ -3,7 +3,7 @@ import type { UIDocument } from './types';
 export interface FontLoadReport {
   loaded: FontName[];
   missing: Array<{ family: string; style: string; fallback: string }>;
-  resolved: Record<string, { family: string; style: string }>;
+  resolved: Map<string, FontName>;
 }
 
 const weights = ['thin','extralight','light','regular','medium','semibold','bold','extrabold','black'];
@@ -19,46 +19,33 @@ function distance(font:FontName, weight:number, slanted:boolean) {
   return Math.abs(weight-actual) + (italic(font.style) === slanted ? 0 : 1000) + (index < 0 ? 50 : 0);
 }
 
-function styleScore(style: string, weight: number, italic: boolean): number {
-  const wanted = weightToStyle(weight, italic).toLowerCase();
-  const value = style.toLowerCase();
-  if (value === wanted) return 100;
-  if (value.replace(/\s+italic$/, '') === wanted.replace(/\s+italic$/, '')) return italic === /italic/.test(value) ? 80 : 60;
-  if (italic === /italic/.test(value)) return 20;
-  return 0;
-}
-
 export async function loadAllFonts(doc: UIDocument): Promise<FontLoadReport> {
-  const report: FontLoadReport = { loaded: [], missing: [], resolved: {} };
-  const seen = new Set<string>();
-  // listAvailableFontsAsync lets us accept fonts whose Figma style name differs
-  // from the CSS name (for example "Book" instead of "Regular").
-  const available = await figma.listAvailableFontsAsync();
-
-  // Всегда грузим Inter Regular как фолбечик
-  await figma.loadFontAsync({ family: 'Inter', style: 'Regular' });
-
+  const report: FontLoadReport = { loaded: [], missing: [], resolved: new Map() };
+  const regular = {family:'Inter',style:'Regular'};
+  await figma.loadFontAsync(regular);
+  const families = new Map<string,FontName[]>();
+  for (const {fontName} of await figma.listAvailableFontsAsync()) {
+    const id = normalize(fontName.family);
+    if (!families.has(id)) families.set(id,[]);
+    families.get(id)!.push(fontName);
+  }
   for (const font of doc.fonts) {
-    const key = `${font.family}|${font.style}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-
-    const familyFonts = available.filter(item => item.fontName.family.toLowerCase() === font.family.toLowerCase());
-    const italic = /italic|oblique/i.test(font.style);
-    const candidate = familyFonts
-      .map(item => ({ item, score: styleScore(item.fontName.style, font.weight, italic) }))
-      .sort((a, b) => b.score - a.score)[0];
-    const requested = { family: font.family, style: font.style };
-    const target = candidate && candidate.score > 0 ? candidate.item.fontName : requested;
-    if (await tryLoadFont(target.family, target.style)) {
-      report.loaded.push(target);
-      report.resolved[key] = target;
-      report.resolved[`${font.family}|${weightToStyle(font.weight, italic)}`] = target;
-    } else {
-      await figma.loadFontAsync({ family: 'Inter', style: 'Regular' });
-      report.missing.push({ family: font.family, style: font.style, fallback: 'Inter' });
-      report.resolved[key] = { family: 'Inter', style: 'Regular' };
-      report.resolved[`${font.family}|${weightToStyle(font.weight, italic)}`] = { family: 'Inter', style: 'Regular' };
+    const slanted = italic(font.style);
+    const id = key(font.family,font.weight,slanted);
+    if (report.resolved.has(id)) continue;
+    let selected = regular;
+    const names = new Set([font.family,...(font.fallbacks || []),'Inter']);
+    outer: for (const name of names) {
+      const candidates = [...(families.get(normalize(name)) || [])];
+      const score = (f:FontName) => normalize(f.style) === normalize(font.style) ? -1 : distance(f,font.weight,slanted);
+      candidates.sort((a,b)=>score(a)-score(b));
+      for (const candidate of candidates) {
+        try {
+          await figma.loadFontAsync(candidate);
+          selected = candidate;
+          break outer;
+        } catch { /* A listed font may be unavailable locally. */ }
+      }
     }
     report.resolved.set(id,selected);
     report.loaded.push(selected);
@@ -72,11 +59,7 @@ export async function loadAllFonts(doc: UIDocument): Promise<FontLoadReport> {
 export function resolveFontForNode(
   node: { fontFamily?: string; fontWeight?: number; fontStyle?: string },
   report: FontLoadReport
-): { family: string; style: string } {
-  const family = node.fontFamily || 'Inter';
-  const weight = node.fontWeight || 400;
-  const italic = node.fontStyle === 'ITALIC';
-
-  const key = `${family}|${weightToStyle(weight, italic)}`;
-  return report.resolved[key] || { family, style: weightToStyle(weight, italic) };
+): FontName {
+  return report.resolved.get(key(node.fontFamily || 'Inter', node.fontWeight || 400, node.fontStyle==='ITALIC'))
+    || {family:'Inter',style:'Regular'};
 }
