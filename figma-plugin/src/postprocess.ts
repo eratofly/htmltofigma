@@ -1,7 +1,7 @@
 import type { UIDocument, UINode } from './types';
 
 // One catalog for the complete batch. Reuse matching local styles on repeat imports.
-export async function designSystem(documents: UIDocument[], roots: FrameNode[], pending: FrameNode[], created:BaseStyle[]) {
+export async function designSystem(documents: UIDocument[], roots: FrameNode[], pending: FrameNode[], created:BaseStyle[], linkText:boolean) {
   const prefix = 'HTML2Figma/' + documents[0].url.replace(/^https?:\/\//,'').split('/')[0] + '/';
   const paints = new Map<string,PaintStyle>();
   const types = new Map<string,TextStyle>();
@@ -52,7 +52,7 @@ export async function designSystem(documents: UIDocument[], roots: FrameNode[], 
         }
         types.set(id,style);
       }
-      await n.setTextStyleIdAsync(style.id);
+      if (linkText) await n.setTextStyleIdAsync(style.id);
     }
     if ('fills' in n && Array.isArray(n.fills) && n.fills.length===1) {
       const p=n.fills[0];
@@ -121,10 +121,23 @@ export async function designSystem(documents: UIDocument[], roots: FrameNode[], 
   if (types.size) {
     heading('Typography · '+types.size);
     for (const style of [...types.values()].sort((a,b)=>b.fontSize-a.fontSize)) {
-      label(style.name.slice((prefix+'Type/').length),40,y,13); y+=23;
-      const demo=label('Aa Бб 0123',40,y);
-      await demo.setTextStyleIdAsync(style.id);
-      y+=demo.height+26;
+      // A single editable sample prevents selecting a caption in a different font.
+      const line=style.lineHeight;
+      const height=line.unit==='AUTO'?'Auto':String(+line.value.toFixed(2))+(line.unit==='PERCENT'?'%':'');
+      const name=style.fontName.family+' '+style.fontName.style+' · '+style.fontSize+'/'+height;
+      const demo=figma.createText();
+      board.appendChild(demo);
+      demo.name=name;
+      demo.fontName=style.fontName;
+      demo.fontSize=style.fontSize;
+      demo.lineHeight=style.lineHeight;
+      demo.letterSpacing=style.letterSpacing;
+      demo.characters=name+'  ·  Aa Бб 0123';
+      demo.fills=[{type:'SOLID',color:ink}];
+      if (linkText) await demo.setTextStyleIdAsync(style.id);
+      demo.textAutoResize='WIDTH_AND_HEIGHT';
+      demo.x=40; demo.y=y;
+      y+=Math.max(demo.height,style.fontSize)+26;
     }
   }
   for (const [title,map] of [['Spacing',spacing],['Corner radius',radii]] as const) {

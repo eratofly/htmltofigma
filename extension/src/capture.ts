@@ -2,6 +2,7 @@ import type { UIDocument, UINode, UIColor, UIFontEntry } from '../../figma-plugi
 
 // Chrome serializes this function into the isolated world. Keep helpers inside.
 export async function capture(full: boolean, requestedWidth?:number, pixels=false): Promise<{
+  fontSamples?:{index:number,selector:string}[],
   crops?:{id:string,x:number,y:number,width:number,height:number}[], rasterized?:number, doc: UIDocument, skipped:number, limited:boolean} | {error:string}> {
   const restore: Array<() => void> = []
   try {
@@ -17,15 +18,91 @@ export async function capture(full: boolean, requestedWidth?:number, pixels=fals
         stable = signature===previous ? stable+1 : 0
         previous = signature
       } while ((stable<2 || document.fonts?.status==='loading') && Date.now()<until)
-      const pending = Array.from(document.images).filter(img=>img.loading!=='lazy' && !img.complete && img.decode)
-      await Promise.race([Promise.allSettled(pending.map(img=>img.decode())),timeout(900)])
     }
     if (requestedWidth && innerWidth!==requestedWidth && document.documentElement.clientWidth!==requestedWidth) throw Error(`Ожидалось ${requestedWidth} px, получено ${innerWidth} px`)
+    if (document.fonts?.status==='loading') {
+      await Promise.race([document.fonts.ready,new Promise(resolve=>setTimeout(resolve,1500))])
+    }
     const html = document.documentElement
     const pageHeight = () => Math.max(innerHeight, html.scrollHeight, document.scrollingElement?.scrollHeight ?? 0)
     const pause = (ms:number) => new Promise<void>(resolve => setTimeout(resolve, ms))
     let limited = false
-    const deadline = Date.now() + 15000
+    // Keep browser source selection (picture, srcset, sizes and DPR) intact.
+    // Restore only attributes that the page itself has not changed in the meantime.
+    function temporarily(el:Element,name:string,value:string) {
+      const old=el.getAttribute(name)
+      if (old===value) return
+      el.setAttribute(name,value)
+      restore.push(()=>{
+        if (el.getAttribute(name)!==value) return
+        if (old===null) el.removeAttribute(name)
+        else el.setAttribute(name,old)
+      })
+    }
+
+    function requestDeferred(el:Element) {
+      const attr=(name:string)=>el.getAttribute('data-'+name)?.trim()
+      const srcset=attr('srcset') || attr('lazy-srcset')
+      const sizes=attr('sizes')
+      if (sizes && sizes!=='auto' && !el.hasAttribute('sizes')) temporarily(el,'sizes',sizes)
+      if (srcset && !el.getAttribute('srcset')) temporarily(el,'srcset',srcset)
+      if (!(el instanceof HTMLImageElement)) return
+      const src=attr('src') || attr('lazy-src') || attr('original') || attr('lazy')
+      const current=el.getAttribute('src') || ''
+      const placeholder=!current || el.naturalWidth===1 || /^(data:image\/|about:blank)|placeholder|transparent|blank\.gif/i.test(current)
+      if (src && (placeholder || el.matches('.lazyload,.lazyloading,[loading="lazy"]'))) {
+        try {
+          const url=new URL(src,document.baseURI)
+          if (['http:','https:','blob:'].includes(url.protocol) || /^data:image\//i.test(src))
+            temporarily(el,'src',src)
+        } catch { /* Leave invalid lazy-loading metadata alone. */ }
+      }
+      if (el.getAttribute('loading')==='lazy') temporarily(el,'loading','eager')
+    }
+
+    function prepareImages() {
+      const images=Array.from(document.images).filter(img=>{
+        if (full) return true
+        const rect=img.getBoundingClientRect()
+        return rect.bottom>=0 && rect.top<innerHeight && rect.right>=0 && rect.left<innerWidth
+      })
+      for (const img of images) {
+        if (img.parentElement?.localName==='picture')
+          img.parentElement.querySelectorAll('source').forEach(requestDeferred)
+        requestDeferred(img)
+      }
+      return images
+    }
+
+    // Decode completed responses too: complete may be true for placeholders or broken files.
+    const decoded=new WeakMap<HTMLImageElement,string>()
+    async function waitForImages(maxWait:number) {
+      const end=Date.now()+maxWait
+      for (let pass=0;pass<4;pass++) {
+        const images=prepareImages()
+        await pause(60)
+        const tasks:Promise<void>[]=[]
+        for (const img of images) {
+          const src=img.currentSrc || img.src || img.srcset
+          if (!src || typeof img.decode!=='function' || decoded.get(img)===src) continue
+          tasks.push(img.decode().then(()=>{
+            if ((img.currentSrc || img.src || img.srcset)===src) decoded.set(img,src)
+          }))
+        }
+        if (document.fonts?.status==='loading') tasks.push(document.fonts.ready.then(()=>{}))
+        if (!tasks.length && pass>0) break
+        let timeout:number|undefined
+        const settled=await Promise.race([
+          Promise.allSettled(tasks).then(()=>true),
+          new Promise<boolean>(resolve=>{timeout=window.setTimeout(()=>resolve(false),Math.max(1,end-Date.now()))})
+        ])
+        clearTimeout(timeout)
+        if (!settled || Date.now()>=end) break
+        await pause(100)
+      }
+    }
+
+    let deadline = 0
 
     // A dashboard can have a stationary document and its own scrolling content pane.
     function mainPane() {
@@ -176,6 +253,29 @@ export async function capture(full: boolean, requestedWidth?:number, pixels=fals
       return node.type==='IMAGE'
     }
 
+    const samples = new Map<number,{selector:string,score:number}>()
+    function sampleFont(text:Text,index:number) {
+      // Only a representative element per face/script. No DOM mutations or selectors in the exported document.
+      const host=text.parentElement
+      if (!requestedWidth || !host || host.getRootNode()!==document || index>=48) return
+      const score=Math.min(100,text.data.trim().length)+(host.childElementCount===0?100:0)
+      if ((samples.get(index)?.score || 0)>=score) return
+      const path:string[]=[]
+      for(let el:Element|null=host; el && el!==html; el=el.parentElement){
+        let nth=1
+        for(let sibling=el.previousElementSibling;sibling;sibling=sibling.previousElementSibling) nth++
+        path.unshift(el.localName+':nth-child('+nth+')')
+      }
+      samples.set(index,{selector:'html > '+path.join(' > '),score})
+    }
+    // Keep the declared CSS stack. A temporary browser fallback must not replace the first family.
+    function browserStack(css:CSSStyleDeclaration) {
+      return (css.fontFamily.match(/"[^"]*"|'[^']*'|[^,'"]+/g) || [])
+        .map(name=>name.trim().replace(/^["']|["']$/g,''))
+        .filter(name=>name && !/^(sans-serif|serif|system-ui|ui-sans-serif|monospace|-apple-system|BlinkMacSystemFont)$/i.test(name))
+    }
+    const fontIds=new Map<string,number>()
+    const faceWeights:Record<string,number>={thin:100,extralight:200,ultralight:200,light:300,regular:400,book:400,medium:500,semibold:600,demibold:600,bold:700,extrabold:800,ultrabold:800,black:900,heavy:900}
     function textNode(text:Text, css:CSSStyleDeclaration, parent:DOMRect, container:UINode) {
       if (!text.data.trim() || !px(css.fontSize)) return
       const range = document.createRange()
@@ -190,16 +290,19 @@ export async function capture(full: boolean, requestedWidth?:number, pixels=fals
       const {raw,measured} = lines(text,range,css)
       const chars = css.textTransform === 'uppercase' ? raw.toUpperCase()
         : css.textTransform === 'lowercase' ? raw.toLowerCase() : raw
-      const families = css.fontFamily.split(',').map(name=>name.trim().replace(/["']/g,''))
-        .filter(name=>name && !/^(sans-serif|serif|system-ui|ui-sans-serif|monospace|-apple-system|BlinkMacSystemFont)$/i.test(name))
-      const [rawFamily='Inter',...fallbacks] = families
-      const suffixWeights: Record<string, number> = {'thin':100,'extra light':200,'light':300,'regular':400,'book':400,'medium':500,'semi bold':600,'demi bold':600,'bold':700,'extra bold':800,'black':900,'heavy':900}
-      const suffix = rawFamily.match(/\s+(thin|extra\s+light|light|regular|book|medium|semi\s+bold|demi\s+bold|bold|extra\s+bold|black|heavy)$/i)?.[1]
-      const family = suffix ? rawFamily.slice(0, -suffix.length).trim() : rawFamily
-      const cssWeight = px(css.fontWeight)||400
-      const weight = Math.max(100, Math.min(900, Math.round((suffix && cssWeight === 400 ? suffixWeights[suffix.toLowerCase()] : cssWeight)/100)*100))
-      const italic = /italic|oblique/.test(css.fontStyle)
-      const style = ['','Thin','Extra Light','Light','Regular','Medium','Semi Bold','Bold','Extra Bold','Black'][weight/100] + (italic?' Italic':'')
+      const script=/[а-яё]/i.test(chars)?'cyrl':/[a-z]/i.test(chars)?'latin':'other'
+      const families=browserStack(css)
+      const [rawFamily='Inter',...fallbacks]=families
+      const base=rawFamily.replace(/[ _-]+(italic|oblique)$/i,'')
+      const suffix=base.match(/[ _-]+(thin|(?:extra|ultra)[ _-]?light|light|regular|book|medium|(?:semi|demi|extra|ultra)[ _-]?bold|bold|black|heavy)$/i)
+      const family=(suffix ? base.slice(0,suffix.index) : base) || rawFamily
+      const cssWeight=css.fontWeight==='bold'?700:px(css.fontWeight)||400
+      const axis=css.fontVariationSettings?.match(/["']wght["']\s+([\d.]+)/i)
+      const weight=axis ? Number(axis[1]) : suffix && cssWeight===400 ?
+        faceWeights[suffix[1].toLowerCase().replace(/[ _-]/g,'')] : cssWeight
+      const italic=/italic|oblique/.test(css.fontStyle) || rawFamily!==base
+      const bucket=Math.max(1,Math.min(9,Math.round(weight/100)))
+      const style=['','Thin','Extra Light','Light','Regular','Medium','Semi Bold','Bold','Extra Bold','Black'][bucket]+(italic?' Italic':'')
       const line = px(css.lineHeight)
       const node = layer('TEXT',chars.slice(0,60),box,parent)
       if (iconGlyph(chars,css,node)) {
@@ -207,7 +310,11 @@ export async function capture(full: boolean, requestedWidth?:number, pixels=fals
         container.children.push(node)
         return
       }
-      fonts.set(family+'|'+style,{family,style,weight,fallbacks})
+      const fontKey=JSON.stringify([css.fontFamily,family,weight,italic,requestedWidth?script:''])
+      const fontIndex=fontIds.get(fontKey) ?? fontIds.size
+      fontIds.set(fontKey,fontIndex)
+      fonts.set(fontKey,{family,style,weight,fallbacks,sourceFamily:families[0]})
+      sampleFont(text,fontIndex)
       node.measuredLines = measured
       node.characters = chars
       node.fills.push({type:'SOLID',color:color(css.color)})
@@ -217,7 +324,7 @@ export async function capture(full: boolean, requestedWidth?:number, pixels=fals
         node.height = Math.max(1,node.height+extra)
       }
       node.textStyle = {
-        fontFamily:family, fontWeight:weight, fontStyle:italic?'ITALIC':'NORMAL', fontSize:px(css.fontSize),
+        fontIndex, fontFamily:family, fontWeight:weight, fontStyle:italic?'ITALIC':'NORMAL', fontSize:px(css.fontSize),
         lineHeight:line?{unit:'PIXELS',value:line}:{unit:'AUTO'}, letterSpacing:px(css.letterSpacing),
         textAlignHorizontal:css.textAlign==='center'?'CENTER':css.textAlign==='right'?'RIGHT':'LEFT',
         textAlignVertical:'TOP'
@@ -239,9 +346,23 @@ export async function capture(full: boolean, requestedWidth?:number, pixels=fals
           const canvas = document.createElement('canvas')
           canvas.width = Math.max(1,Math.round(w*scale))
           canvas.height = Math.max(1,Math.round(h*scale))
-          canvas.getContext('2d')!.drawImage(el,0,0,canvas.width,canvas.height)
-          const data = canvas.toDataURL()
-          if (!data.startsWith('data:image/png') || stats.assetBytes + data.length*0.75 > 16*1024*1024) throw Error()
+          const ctx=canvas.getContext('2d')!
+          ctx.drawImage(el,0,0,canvas.width,canvas.height)
+          let data=canvas.toDataURL()
+          // Large opaque photos otherwise exhaust the JSON budget early on long pages.
+          if (data.length>384*1024 && el instanceof HTMLImageElement) {
+            const rgba=ctx.getImageData(0,0,canvas.width,canvas.height).data
+            let opaque=true
+            for (let i=3;i<rgba.length;i+=4) if (rgba[i]!==255) {opaque=false;break}
+            if (opaque) {
+              const jpeg=canvas.toDataURL('image/jpeg',0.93)
+              if (jpeg.length<data.length && jpeg.startsWith('data:image/jpeg')) data=jpeg
+            }
+          }
+          if (!/^data:image\/(png|jpeg);base64,/.test(data) || stats.assetBytes + data.length*0.75 > 16*1024*1024) {
+            unavailable(node)
+            return
+          }
           ref = 'img-'+node.id
           refs.set(key,ref)
           assets[ref] = data
@@ -437,7 +558,7 @@ export async function capture(full: boolean, requestedWidth?:number, pixels=fals
         img.referrerPolicy = 'no-referrer'
         img.src = url
         try {
-          await Promise.race([img.decode(),pause(2500)])
+          await Promise.race([img.decode(),pause(10000)])
           if (!img.naturalWidth) throw Error()
           if (layout && (tint || Math.max(node.width,node.height)<=512)) {
             const b=imageBox(layout.area,img.naturalWidth,img.naturalHeight,layout.size,layout.offset)
@@ -649,6 +770,9 @@ export async function capture(full: boolean, requestedWidth?:number, pixels=fals
         }
       }
     }
+    // Warm up native lazy loading before taking any snapshot, including fixed banners.
+    await waitForImages(full ? 2500 : 10000)
+    deadline=Date.now()+15000
     let pane = full && pageHeight()<=innerHeight+16 ? mainPane() : undefined
     snapshotOverlays()
     if (full) {
@@ -657,8 +781,8 @@ export async function capture(full: boolean, requestedWidth?:number, pixels=fals
         pane = mainPane()
         if (pane) await preload(pane)
       }
-      const pending = Array.from(document.images).filter(img => !img.complete && typeof img.decode === 'function')
-      await Promise.race([Promise.allSettled([document.fonts?.ready, ...pending.map(img=>img.decode())]),pause(1200)])
+      // Intersection observers can add or swap sources while the page scrolls.
+      await waitForImages(10000)
     }
     // Some support widgets are inserted during lazy loading.
     if (full && pixels) snapshotOverlays()
@@ -687,7 +811,8 @@ export async function capture(full: boolean, requestedWidth?:number, pixels=fals
       for (const child of n.children) collect(child,x,y)
     }
     if (pixels && failed.size) collect(root,area.left,area.top)
-    return {crops,doc:{version:'1.0',url:location.origin,capturedAt:new Date().toISOString(),
+    const fontSamples=Array.from(samples,([index,{selector}])=>({index,selector}))
+    return {fontSamples,crops,doc:{version:'1.0',url:location.origin,capturedAt:new Date().toISOString(),
       viewportWidth:width,viewportHeight:height,root,assets,fonts:[...fonts.values()],stats},skipped,limited}
   } catch (e) {
     return {error:String(e)}

@@ -21,6 +21,51 @@ declare const chrome: {
   scripting:{executeScript<T extends (...args:any[])=>any>(o:{target:Target,func:T,args:Parameters<T>}):Promise<{result?:Awaited<ReturnType<T>>}[]>}
 }
 
+// DevTools exposes the face used for actual glyphs, including fallback scripts.
+// A failed probe leaves the computed CSS stack intact.
+async function resolveFonts(target:Target, result:Extract<Result,{doc:unknown}>) {
+  const samples=result.fontSamples
+  delete result.fontSamples
+  if (!samples?.length) return
+  const send=(method:string,params?:object)=>chrome.debugger.sendCommand(target,method,params)
+  try {
+    await send('DOM.enable')
+    await send('CSS.enable')
+    const {root}=await send('DOM.getDocument',{depth:0}) as {root:{nodeId:number}}
+    for (const {index,selector} of samples) {
+      const entry=result.doc.fonts[index]
+      if (!entry) continue
+      try {
+        const {nodeId}=await send('DOM.querySelector',{nodeId:root.nodeId,selector}) as {nodeId:number}
+        if (!nodeId) continue
+        const {fonts}=await send('CSS.getPlatformFontsForNode',{nodeId}) as {
+          fonts:{familyName:string,glyphCount:number}[]
+        }
+        const used=fonts.filter(f=>f.glyphCount>0 && f.familyName && !/emoji/i.test(f.familyName))
+          .sort((a,b)=>b.glyphCount-a.glyphCount)[0]
+        if (!used || used.familyName===entry.family) continue
+        if (entry.sourceFamily) {
+          // A platform name can resolve a webfont alias, but cannot override the CSS family.
+          entry.platformFamily=used.familyName
+          continue
+        }
+        entry.fallbacks=[...new Set([entry.family,...(entry.fallbacks || [])])].filter(name=>name!==used.familyName)
+        entry.family=used.familyName
+      } catch { /* The element can disappear during capture. */ }
+    }
+    function sync(node:typeof result.doc.root) {
+      const style=node.textStyle
+      if (style && style.fontIndex!==undefined) style.fontFamily=result.doc.fonts[style.fontIndex].family
+      node.children.forEach(sync)
+    }
+    sync(result.doc.root)
+  } catch { /* Platform font inspection is optional. */ }
+  finally {
+    await send('CSS.disable').catch(()=>{})
+    await send('DOM.disable').catch(()=>{})
+  }
+}
+
 chrome.runtime.onConnect.addListener(port=>{
   let stopped = false
   let started = false
@@ -87,6 +132,7 @@ chrome.runtime.onConnect.addListener(port=>{
             } catch { /* Leave unavailable content in the skipped count. */ }
           }
         }
+        await resolveFonts(target,result)
         delete result.crops
         if (!stopped) port.postMessage({result})
       }

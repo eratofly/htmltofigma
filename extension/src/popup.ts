@@ -53,7 +53,7 @@ start.onclick = async () => {
   output.hidden = true
   start.disabled = sizes.disabled = mode.disabled = pixels.disabled = height.disabled = true
   json = ''
-  status.textContent = mode.value === 'full' ? 'Прокручиваю страницу для загрузки блоков. Оставьте окно открытым…' : 'Собираю слои и изображения…'
+  status.textContent = mode.value === 'full' ? 'Загружаю изображения и прокручиваю страницу. Оставьте окно открытым…' : 'Дожидаюсь загрузки изображений…'
   try {
     const [tab] = await chrome.tabs.query({active:true, currentWindow:true})
     if (tab?.id == null) throw Error('Нет активной вкладки')
@@ -64,7 +64,7 @@ start.onclick = async () => {
     const documents = results.map(result=>{
       if (!result || 'error' in result) throw Error(result?.error || 'Нет данных страницы')
       const {doc,skipped,limited} = result
-      descriptions.push(`${doc.viewportWidth} × ${doc.viewportHeight} px · Слоёв: ${doc.stats.nodeCount}` +
+      descriptions.push(`${doc.viewportWidth} × ${doc.viewportHeight} px · Слоёв: ${doc.stats.nodeCount} · Изображений: ${doc.stats.imageCount}` +
         (result.rasterized ? ` · PNG: ${result.rasterized}` : '') + (limited?' · Прокрутка неполная':'') + (skipped?` · Пропущено изображений: ${skipped}`:''))
       return doc
     })

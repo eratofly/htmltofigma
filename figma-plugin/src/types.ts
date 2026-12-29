@@ -31,6 +31,7 @@ export type UIEffect =
   | { type: 'LAYER_BLUR' | 'BACKGROUND_BLUR'; radius: number };
 
 export interface UITextStyle {
+  fontIndex?: number;
   fontFamily: string;
   fontWeight: number;
   fontStyle: 'NORMAL' | 'ITALIC';
@@ -73,6 +74,8 @@ export interface UINode {
 }
 
 export interface UIFontEntry {
+  sourceFamily?: string;
+  platformFamily?: string;
   fallbacks?: string[];
   family: string;
   style: string;

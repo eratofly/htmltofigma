@@ -1,5 +1,6 @@
-import {readFileSync,writeFileSync} from 'node:fs'
-const script = readFileSync('dist/capture.js','utf8').replace('export async function','async function')
+import {writeFileSync} from 'node:fs'
+import {capture} from '../dist/capture.js'
+const script = 'const capture = '+capture.toString()+';'
 const fixture = `<!doctype html><meta charset="utf-8"><style>
 body{margin:0} header{display:flex;padding:16px;gap:12px;align-items:center}
 svg{width:24px;height:24px;padding:8px}

@@ -249,3 +249,68 @@ test('only visible widget areas become PNG candidates and only when enabled',asy
   assert.equal(enabled.crops[0].width,200)
   assert.equal((await run(true)).crops.length,0)
 })
+
+test('font suffixes, italic and variable weights survive capture',async()=>{
+  const {doc}=await page(`<div style="font-family:Brand-SemiBold-Italic;font-size:16px">Пример</div>
+    <div style="font-family:Brand;font-variation-settings:'wght' 535;font-size:16px">Sample</div>`)(false)
+  const [a,b]=doc.fonts
+  assert.deepEqual([a.family,a.style,a.weight],['Brand','Semi Bold Italic',600])
+  assert.equal(b.weight,535)
+  assert.equal(doc.root.children[0].children[1].children[0].textStyle.fontIndex,1)
+})
+
+test('current width capture retains the first CSS choice for Cyrillic',async()=>{
+  const run=page('<div style="font-family:LatinOnly, Brand; font-size:16px">Пример</div>',w=>{
+    w.CanvasRenderingContext2D=class {}
+    w.HTMLCanvasElement.prototype.getContext=()=>({
+      measureText(){return {width:this.font.includes('Brand')?95:this.font.endsWith('serif')?70:100}}
+    })
+  })
+  const {doc}=await run(false)
+  assert.equal(doc.fonts[0].family,'LatinOnly')
+  assert.equal(doc.fonts[0].fallbacks[0],'Brand')
+})
+
+test('decode lazy picture before export and restore original attributes',async()=>{
+  let win
+  const actions=[]
+  const run=page('<picture><source data-srcset="/large.jpg 2x"><img loading="lazy" src="/placeholder.gif" data-src="/photo.jpg"></picture>',w=>{
+    win=w
+    const img=w.document.images[0]
+    const source=w.document.querySelector('source')
+    Object.defineProperty(img,'complete',{value:true})
+    img.decode=async()=>{
+      actions.push([img.getAttribute('loading'),img.getAttribute('src'),source.getAttribute('srcset')])
+      await Promise.resolve()
+      Object.defineProperties(img,{naturalWidth:{value:40},naturalHeight:{value:20}})
+    }
+    w.HTMLCanvasElement.prototype.getContext=()=>({drawImage(){actions.push('draw')}})
+    w.HTMLCanvasElement.prototype.toDataURL=()=>'data:image/png;base64,AAAA'
+  })
+  const {doc}=await run(true)
+  assert.deepEqual(actions,[['eager','/photo.jpg','/large.jpg 2x'],'draw'])
+  assert.equal(doc.stats.imageCount,1)
+  assert.equal(win.document.images[0].getAttribute('loading'),'lazy')
+  assert.equal(win.document.images[0].getAttribute('src'),'/placeholder.gif')
+  assert.equal(win.document.querySelector('source').hasAttribute('srcset'),false)
+})
+
+test('image inserted on scroll is decoded in the final pass',async()=>{
+  const run=page('<main></main>',w=>{
+    w.scrollTo=({top})=>{
+      w.scrollY=top
+      if(top<=0 || w.document.images.length) return
+      const img=w.document.createElement('img')
+      img.dataset.lazySrc='/late.jpg'
+      img.decode=async()=>{
+        if(img.getAttribute('src')==='/late.jpg') Object.defineProperties(img,{naturalWidth:{value:64},naturalHeight:{value:64}})
+      }
+      w.document.body.append(img)
+    }
+    w.HTMLCanvasElement.prototype.getContext=()=>({drawImage(){}})
+    w.HTMLCanvasElement.prototype.toDataURL=()=>'data:image/png;base64,AAAA'
+  })
+  const {doc,skipped}=await run(true)
+  assert.equal(doc.stats.imageCount,1)
+  assert.equal(skipped,0)
+})

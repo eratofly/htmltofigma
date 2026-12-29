@@ -1,5 +1,5 @@
 import type { UINode, UIDocument, UIFill, UIEffect } from './types';
-import { loadAllFonts, resolveFontForNode, type FontLoadReport } from './font-loader';
+import { resolveFontForNode, type FontLoadReport } from './font-loader';
 
 export interface RenderResult {
   rootFrame: FrameNode;
@@ -112,15 +112,13 @@ async function buildNode(
   if (node.type === 'TEXT') {
     const text = figma.createText();
     const ts = node.textStyle;
-    const font = resolveFontForNode(
-      { fontFamily: ts?.fontFamily, fontWeight: ts?.fontWeight, fontStyle: ts?.fontStyle },
-      fontReport
-    );
+    const font = resolveFontForNode(ts, fontReport);
 
     try {
       text.fontName = { family: font.family, style: font.style };
     } catch {
-      text.fontName = { family: 'Inter', style: 'Regular' };
+      text.remove();
+      throw Error(`Figma не смогла применить ${font.family} ${font.style}. Проверьте доступность шрифта.`);
     }
 
     text.characters = node.characters || '';
@@ -308,12 +306,10 @@ function applyLayoutSizing(node: SceneNode, ir: UINode): void {
 
 // ─── Публичный API ───
 
-export async function renderDocument(doc: UIDocument, previous?: FrameNode): Promise<RenderResult> {
+export async function renderDocument(doc: UIDocument, fontReport:FontLoadReport, previous?: FrameNode): Promise<RenderResult> {
   const start = Date.now();
   const counters = { nodes: 0 };
 
-  figma.notify('⏳ Загружаю шрифты…');
-  const fontReport = await loadAllFonts(doc);
 
   figma.notify(`⏳ Рендерю ${doc.stats.nodeCount} нод…`);
 

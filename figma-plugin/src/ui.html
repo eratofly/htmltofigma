@@ -28,7 +28,7 @@
     select { width:100%; margin:6px 0 14px; padding:8px; color:inherit;
       background:var(--figma-color-bg-secondary); border:1px solid var(--figma-color-border); border-radius:4px; }
     textarea {
-      width: 100%; min-height: 145px; padding: 8px;
+      width: 100%; min-height: 86px; padding: 8px;
       font-family: 'SF Mono', Menlo, monospace; font-size: 11px;
       border: 1px solid var(--figma-color-border);
       border-radius: 4px; background: var(--figma-color-bg-secondary);
@@ -62,14 +62,16 @@
     .status.success { background: #d4edda; color: #155724; }
     .status.error { background: #f8d7da; color: #721c24; }
 
-    .result-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 12px; }
-    .result-item {
-      padding: 8px; background: var(--figma-color-bg-secondary);
-      border-radius: 4px; text-align: center;
-    }
-    .result-item .value { font-size: 18px; font-weight: 600; color: var(--figma-color-text); }
-    .result-item .label { font-size: 10px; color: var(--figma-color-text-secondary); text-transform: uppercase; margin-top: 2px; }
-
+    #fonts { margin-top:10px; }
+    #fonts header { display:flex; align-items:center; justify-content:space-between; }
+    #retry { width:auto; padding:6px; margin:0; background:transparent; color:var(--figma-color-text-brand); }
+    #font-list { max-height:190px; overflow:auto; }
+    .face { padding:9px 2px; border-top:1px solid var(--figma-color-border); overflow-wrap:anywhere; }
+    .face span { float:right; font-size:11px; }
+    .face select { margin:7px 0 0; }
+    .face .hint { margin-top:4px; }
+    .ok { color:var(--figma-color-text-success); }
+    .warn { color:var(--figma-color-text-warning); }
     .hint { font-size: 11px; color: var(--figma-color-text-secondary); margin-top: 8px; line-height: 1.4; }
   </style>
 </head>
@@ -87,11 +89,16 @@
   </select>
   <div style="display:grid;gap:8px;margin-bottom:12px">
     <label><input id="clean" type="checkbox" checked> Очистить и переименовать слои</label>
-    <label><input id="system" type="checkbox" checked> Создать дизайн-систему и связать стили</label>
+    <label><input id="system" type="checkbox" checked> Создать дизайн-систему</label>
+    <label style="padding-left:20px"><input id="linkText" type="checkbox"> Привязать текст к локальным стилям Figma</label>
   </div>
   <div class="panel active" id="panel-paste">
     <textarea id="json-input" placeholder='Вставьте UIDocument JSON сюда...&#10;&#10;{"version":"1.0","root":{...},"assets":{},"fonts":[]}'></textarea>
-    <button id="btn-render-json">Рендерить</button>
+    <section id="fonts" hidden>
+      <header><strong id="font-summary" aria-live="polite"></strong><button id="retry">Проверить снова</button></header>
+      <div id="font-list"></div>
+    </section>
+    <button disabled id="btn-render-json">Рендерить</button>
     <div class="hint">Один экран или два адаптива в одном JSON. Замена применяется к первому экрану.</div>
   </div>
 
@@ -103,20 +110,10 @@
 
   <div class="status" id="status"></div>
 
-  <div id="result" style="display:none;">
-    <h2>Результат</h2>
-    <div class="result-grid">
-      <div class="result-item"><div class="value" id="r-nodes">0</div><div class="label">Нод</div></div>
-      <div class="result-item"><div class="value" id="r-time">0s</div><div class="label">Время</div></div>
-      <div class="result-item"><div class="value" id="r-colors">0</div><div class="label">Цветовых стилей</div></div>
-      <div class="result-item"><div class="value" id="r-texts">0</div><div class="label">Текстовых стилей</div></div>
-    </div>
-    <div id="missing-fonts" style="margin-top:12px;"></div>
-  </div>
-
   <script>
     const $ = (s) => document.querySelector(s);
-    const options = () => ({ replaceId: $('#destination').value, clean: $('#clean').checked, system: $('#system').checked });
+    $('#system').onchange = () => { $('#linkText').disabled = !$('#system').checked; };
+    const options = () => ({ replaceId: $('#destination').value, clean: $('#clean').checked, system: $('#system').checked, linkText: $('#linkText').checked });
     const tabs = document.querySelectorAll('.tab');
     const panels = document.querySelectorAll('.panel');
 
@@ -135,19 +132,91 @@
       statusEl.className = `status show ${type}`;
     }
 
-    $('#btn-render-json').addEventListener('click', () => {
-      const json = $('#json-input').value.trim();
-      if (!json) { showStatus('Вставьте JSON', 'error'); return; }
-      try {
-        JSON.parse(json);
-      } catch (e) {
-        showStatus('Невалидный JSON: ' + e.message, 'error');
+    const jsonInput = $('#json-input');
+    const render = $('#btn-render-json');
+    const list = $('#font-list');
+    const retry = $('#retry');
+    let request = 0;
+    let timer;
+    let choices = Object.create(null);
+
+    function check(reset = false) {
+      clearTimeout(timer);
+      const current = ++request;
+      if (reset) choices = Object.create(null);
+      render.disabled = true;
+      statusEl.className = 'status';
+      list.replaceChildren();
+      $('#fonts').hidden = !jsonInput.value.trim();
+      if ($('#fonts').hidden) return;
+      $('#font-summary').textContent = 'Проверяю шрифты…';
+      retry.disabled = true;
+      timer = setTimeout(() => {
+        parent.postMessage({pluginMessage:{type:'CHECK_FONTS', request:current, doc:jsonInput.value, choices}}, '*');
+      }, reset ? 300 : 0);
+    }
+
+    function showFonts(msg) {
+      if (msg.request !== request) return;
+      retry.disabled = false;
+      if (msg.error) {
+        $('#font-summary').textContent = 'Проверка не завершена';
+        showStatus(msg.error,'error');
         return;
       }
-      showStatus('Рендерю…', 'info');
-      $('#btn-render-json').disabled = true;
-      parent.postMessage({ pluginMessage: { type: 'RENDER_JSON', ...options(), doc: json } }, '*');
-    });
+      const groups = new Map();
+      for (const row of msg.rows) {
+        if (!groups.has(row.id)) groups.set(row.id,[]);
+        groups.get(row.id).push(row);
+      }
+      $('#font-summary').textContent = !groups.size ? 'Нет текстовых слоёв' :
+        msg.blocked.length ? 'Нужна замена · ' + msg.blocked.length : 'Проверено гарнитур · ' + groups.size;
+      for (const [id,rows] of groups) {
+        const missing = rows.some(r=>r.status==='missing');
+        const nearest = rows.some(r=>r.status==='nearest');
+        const block = document.createElement('div');
+        block.className = 'face';
+        const title = document.createElement('strong');
+        title.textContent = rows[0].family;
+        const state = document.createElement('span');
+        state.textContent = missing ? (msg.blocked.includes(id)?'Недоступен':'Выбрана замена') :
+          nearest ? 'Ближайшее начертание' : 'Доступен';
+        state.className = missing || nearest ? 'warn' : 'ok';
+        block.append(title,state);
+        const description = document.createElement('div');
+        description.className = 'hint';
+        description.textContent = rows.map(r => {
+          const weight = r.weight + (r.italic ? ' Italic' : '');
+          if (r.status==='available') return r.selected.style+' ('+weight+')';
+          return weight + ' → ' + r.selected.family + ' ' + r.selected.style;
+        }).join(' · ');
+        if (missing && msg.blocked.includes(id)) description.prepend('Вариант замены · ');
+        block.append(description);
+        if (missing) {
+          const select = document.createElement('select');
+          select.setAttribute('aria-label','Замена для '+rows[0].family);
+          select.add(new Option('Выберите замену или подключите шрифт',''));
+          const preferred = msg.families.filter(name => msg.rows.some(r=>r.selected.family===name && r.status==='available'));
+          for (const name of new Set([...preferred,...msg.families])) select.add(new Option(name,name));
+          select.value = choices[id] || '';
+          select.onchange = () => { choices[id]=select.value; check(); };
+          block.append(select);
+        }
+        list.append(block);
+      }
+      render.disabled = !!msg.blocked.length;
+    }
+
+    jsonInput.oninput = () => check(true);
+    retry.onclick = () => check();
+    render.onclick = () => {
+      if (render.disabled) return;
+      render.disabled = retry.disabled = jsonInput.disabled = true;
+      $('#btn-fetch-relay').disabled = true;
+      list.querySelectorAll('select').forEach(s=>s.disabled=true);
+      showStatus('Проверяю шрифты и создаю макет…');
+      parent.postMessage({pluginMessage:{type:'RENDER_JSON',...options(),choices,doc:jsonInput.value}}, '*');
+    };
 
     $('#btn-fetch-relay').addEventListener('click', () => {
       const sessionId = $('#session-input').value.trim();
@@ -171,34 +240,21 @@
         showStatus(msg.message, 'info');
       }
 
+      if (msg.type === 'FONT_CHECK') showFonts(msg);
       if (msg.type === 'RELAY_OK') {
-        $('#json-input').value = JSON.stringify(msg.doc, null, 2);
-        showStatus('Загружено. Рендерю…', 'info');
-        parent.postMessage({ pluginMessage: { type: 'RENDER_JSON', ...options(), doc: msg.doc } }, '*');
-      }
-
-      if (msg.type === 'DONE') {
-        showStatus('Готово!', 'success');
-        $('#btn-render-json').disabled = false;
         $('#btn-fetch-relay').disabled = false;
-        $('#result').style.display = 'block';
-        $('#r-nodes').textContent = msg.nodeCount;
-        $('#r-time').textContent = (msg.durationMs / 1000).toFixed(1) + 's';
-        $('#r-colors').textContent = msg.colorStyles;
-        $('#r-texts').textContent = msg.textStyles;
-
-        if (msg.fontsMissing > 0) {
-          const unique = [...new Set(msg.missingFonts)];
-          $('#missing-fonts').innerHTML =
-            `<div class="status show info">⚠️ ${msg.fontsMissing} шрифтов заменено на Inter: ${unique.join(', ')}</div>`;
-        } else {
-          $('#missing-fonts').innerHTML = '';
-        }
+        jsonInput.value = JSON.stringify(msg.doc);
+        tabs[0].click();
+        check(true);
       }
 
       if (msg.type === 'ERROR') {
         showStatus('❌ ' + msg.message, 'error');
-        $('#btn-render-json').disabled = false;
+        if (jsonInput.disabled) {
+          jsonInput.disabled = retry.disabled = false;
+          list.querySelectorAll('select').forEach(s=>s.disabled=false);
+          render.disabled = false;
+        }
         $('#btn-fetch-relay').disabled = false;
       }
     };

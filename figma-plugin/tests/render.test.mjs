@@ -4,7 +4,7 @@ import {readFileSync} from 'node:fs'
 import {runInNewContext} from 'node:vm'
 
 const code = readFileSync(new URL('../dist/code.js',import.meta.url),'utf8')
-function plugin(){
+function plugin(faces, unavailable=false){
   const messages = [], closed = [], texts = [], vectors = []
   let id = 0
   const paints=[],types=[],effects=[]
@@ -39,12 +39,16 @@ function plugin(){
     },
     createNodeFromSvg(svg){vectors.push(svg);return frame()},
     async listAvailableFontsAsync(){
-      return ['Regular','SemiBold'].map(style=>({fontName:{family:'Brand',style}}))
+      return faces || ['Regular','SemiBold'].map(style=>({fontName:{family:'Brand',style}}))
     },
-    async loadFontAsync(){}
+    async loadFontAsync(font){ if(unavailable && font.family==='Onest') throw Error('missing') }
   }
   runInNewContext(code,{figma,__html__:'',URL,console})
   return {paints,types,effects,messages,closed,texts,vectors,page:figma.currentPage,
+    check:async(doc,choices={})=>{
+      await figma.ui.onmessage({type:'CHECK_FONTS',request:42,doc:JSON.stringify(doc),choices})
+      return messages.at(-1)
+    },
     targets:()=>figma.ui.onmessage({type:'GET_TARGETS'}),
     render:(doc,replaceId,opts={})=>figma.ui.onmessage({...opts,replaceId,type:'RENDER_JSON',doc:JSON.stringify(doc)})}
 }
@@ -63,7 +67,7 @@ test('renders SVG and resolves fonts by weight before closing once',async()=>{
   const fonts=[{family:'Brand',weight:600,style:'Semi Bold'},{family:'Missing',weight:400,style:'Regular',fallbacks:['Brand']}]
   const children=fonts.map(f=>({...root,type:'TEXT',characters:'abc',textStyle:{fontFamily:f.family,fontWeight:f.weight}}))
   children.push({...root,type:'VECTOR',svg:'<svg/>'})
-  await api.render({version:'1.0',viewportWidth:100,viewportHeight:100,root:{...root,children},fonts})
+  await api.render({version:'1.0',viewportWidth:100,viewportHeight:100,root:{...root,children},fonts},null,{allowFallback:true})
   assert.equal(api.closed.length,1,JSON.stringify(api.messages))
   assert.match(api.closed[0],/Missing Regular → Brand Regular/)
   assert.equal(api.texts[0].fontName.style,'SemiBold')
@@ -116,7 +120,7 @@ test('two breakpoints, shared styles, layer cleanup and repeat import',async()=>
   const button={...sample.root,meta:{tagName:'button'},x:5,y:2,fills,children:[text],effects:[{type:'LAYER_BLUR',radius:2}]}
   const wrapper={...sample.root,meta:{tagName:'div'},rotation:0,padding:{},x:8,y:20,children:[button]}
   const batch={documents:[1920,370].map(viewportWidth=>({...sample,viewportWidth,root:{...sample.root,children:[wrapper]}}))}
-  await api.render(batch,null,{clean:true,system:true})
+  await api.render(batch,null,{clean:true,system:true,linkText:true})
   assert.equal(api.closed.length,1,JSON.stringify(api.messages))
   const [desktop,mobile,board]=api.page.children
   assert.equal(desktop.width,1920)
@@ -153,4 +157,120 @@ test('fallback font width cannot shift the next icon in an Auto Layout row',asyn
   assert.equal(frame.layoutMode,'NONE')
   assert.equal(frame.children[1].x,50)
   assert.equal(frame.children[1].y,8)
+})
+
+test('choose the closest weight, static family aliases and slant independently',async()=>{
+  const api=plugin(['Thin','Regular','Demi Bold','Medium Italic','Black'].map(style=>({fontName:{family:'Brand Sans',style}})))
+  const fonts=[
+    {family:'BrandSans',weight:565,style:'Semi Bold'},
+    {family:'Brand Sans',weight:400,style:'Italic'},
+    {family:'Brand Sans',weight:800,style:'Extra Bold'},
+  ]
+  const children=fonts.map((f,fontIndex)=>({...sample.root,type:'TEXT',characters:'Пример',textStyle:{
+    fontFamily:f.family,fontIndex,fontWeight:f.weight,fontStyle:fontIndex===1?'ITALIC':'NORMAL',fontSize:16}}))
+  await api.render({...sample,fonts,root:{...sample.root,children}})
+  assert.deepEqual(api.texts.map(t=>t.fontName.style),['Demi Bold','Medium Italic','Black'])
+})
+
+test('fallback stacks for two runs with the same CSS family stay separate',async()=>{
+  const api=plugin(['Latin','Cyrillic'].map(family=>({fontName:{family,style:'Regular'}})))
+  const fonts=['Latin','Cyrillic'].map(f=>({family:'Alias',weight:400,style:'Regular',fallbacks:[f]}))
+  const children=fonts.map((f,fontIndex)=>({...sample.root,type:'TEXT',characters:fontIndex?'Текст':'Text',
+    textStyle:{fontFamily:'Alias',fontIndex,fontWeight:400,fontSize:16}}))
+  await api.render({...sample,fonts,root:{...sample.root,children}},null,{allowFallback:true})
+  assert.deepEqual(api.texts.map(t=>t.fontName.family),['Latin','Cyrillic'])
+})
+
+test('unlinked typography preview matches editable text, including line height and spacing',async()=>{
+  const api=plugin()
+  const textStyle={fontFamily:'Brand',fontWeight:600,fontSize:22,lineHeight:{unit:'PIXELS',value:30.8},letterSpacing:-0.4}
+  const text={...sample.root,type:'TEXT',characters:'Пример',textStyle}
+  await api.render({...sample,fonts:[{family:'Brand',style:'Semi Bold',weight:600}],root:{...sample.root,children:[text]}},null,{system:true})
+  const [page,board]=api.page.children
+  const original=page.children[0].children[0]
+  const preview=board.children.find(n=>n.characters?.includes('Aa Бб'))
+  for (const n of [original,preview]){
+    assert.equal(n.textStyleId,undefined)
+    assert.equal(n.fontName.family,'Brand')
+    assert.equal(n.fontName.style,'SemiBold')
+    assert.equal(n.fontSize,22)
+    assert.equal(n.lineHeight.value,30.8)
+    assert.equal(n.letterSpacing.value,-0.4)
+  }
+  assert.equal(api.types.length,1)
+  assert.match(preview.characters,/Brand SemiBold · 22\/30.8/)
+})
+
+const ispringFaces=['Roboto','Onest','Euclid Circular B'].flatMap(family=>['Regular','Medium','SemiBold','Bold'].map(style=>({fontName:{family,style}})))
+function ispringSample(){
+  const fonts=['Onest Medium','Euclid Circular B SemiBold','Roboto','Onest Regular'].map(family=>({family,weight:400,style:'Regular',fallbacks:['Roboto']}))
+  const children=fonts.map((f,i)=>({...sample.root,type:'TEXT',characters:'Текст',textStyle:{
+    fontFamily:f.family,fontWeight:400,fontIndex:i===2?i:undefined,fontSize:22,lineHeight:{unit:'PIXELS',value:30.8}
+  }}))
+  return {...sample,fonts,root:{...sample.root,children}}
+}
+test('iSpring keeps each CSS family and recovers legacy weights',async()=>{
+  const api=plugin(ispringFaces)
+  await api.render({...ispringSample(),url:'https://www.ispring.ru'},null,{system:true})
+  const layers=api.page.children[0].children[0].children
+  assert.deepEqual(layers.map(n=>n.fontName.family),['Onest','Euclid Circular B','Roboto','Onest'])
+  assert.deepEqual(layers.map(n=>n.fontName.style),['Medium','SemiBold','Regular','Regular'])
+  assert.deepEqual(api.types.map(s=>s.fontName.family),['Onest','Euclid Circular B','Roboto','Onest'])
+})
+test('unavailable family leaves the old layout intact until substitution is enabled',async()=>{
+  const api=plugin(ispringFaces,true)
+  await api.render(sample)
+  const [old]=api.page.children
+  await api.render(ispringSample(),old.id)
+  assert.deepEqual(api.page.children,[old])
+  assert.match(api.messages.at(-1).message,/Onest/)
+  await api.render(ispringSample(),old.id,{allowFallback:true})
+  assert.deepEqual(api.page.children[0].children[0].children.map(n=>n.fontName.family),
+    ['Roboto','Euclid Circular B','Roboto','Roboto'])
+})
+test('use the recorded CSS face when an earlier browser capture reported Roboto',async()=>{
+  const api=plugin(ispringFaces)
+  const fonts=['Onest Medium','Euclid Circular B SemiBold'].map(sourceFamily=>({
+    sourceFamily,family:'Roboto',style:'Regular',weight:400
+  }))
+  const children=fonts.map((f,fontIndex)=>({...sample.root,type:'TEXT',characters:'Пример',textStyle:{
+    fontFamily:f.family,fontIndex,fontWeight:400,fontSize:16}}))
+  await api.render({...sample,fonts,root:{...sample.root,children}})
+  assert.deepEqual(api.texts.map(t=>t.fontName.family+' '+t.fontName.style),['Onest Medium','Euclid Circular B SemiBold'])
+})
+
+test('font preflight checks both screens before touching the canvas and respects explicit substitutions',async()=>{
+  const api=plugin(ispringFaces.filter(f=>f.fontName.family!=='Euclid Circular B'))
+  const sample=ispringSample()
+  const batch={documents: [sample,sample]}
+  const check=await api.check(batch)
+  assert.equal(check.type,'FONT_CHECK')
+  assert.equal(check.request,42)
+  assert.equal(check.rows.length,4)
+  assert.deepEqual([...check.blocked],['Euclid Circular B'])
+  assert.ok(check.rows.some(r=>r.family==='Onest' && r.status==='available' && r.weight===500))
+  const missing=check.rows.find(r=>r.status==='missing')
+  const choices={[missing.id]:'Onest'}
+  const ready=await api.check(batch,choices)
+  assert.equal(ready.blocked.length,0)
+  assert.equal(ready.rows.find(r=>r.id===missing.id).selected.style,'SemiBold')
+  assert.equal(api.page.children.length,0)
+  assert.equal(api.texts.length,0)
+  assert.equal(api.types.length,0)
+  assert.equal(api.closed.length,0)
+  await api.render(batch,null,{choices})
+  assert.equal(api.page.children.length,2)
+  assert.deepEqual(api.texts.slice(0,4).map(n=>n.fontName.family),['Onest','Onest','Roboto','Onest'])
+})
+
+test('preflight retry recognizes newly available fonts and ignores prior replacements',async()=>{
+  const list=ispringFaces.filter(f=>f.fontName.family!=='Euclid Circular B')
+  const api=plugin(list)
+  const check=await api.check(ispringSample())
+  const id=check.rows.find(r=>r.status==='missing').id
+  assert.ok((await api.check(ispringSample(),{[id]:'Nonexistent'})).blocked.length)
+  list.push({fontName:{family:'Euclid Circular B',style:'SemiBold'}})
+  const result=await api.check(ispringSample(),{[id]:'Onest'})
+  assert.equal(result.rows.find(r=>r.id===id).selected.family,'Euclid Circular B')
+  assert.equal(result.blocked.length,0)
 })
