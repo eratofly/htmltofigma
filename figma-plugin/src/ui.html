@@ -28,7 +28,7 @@
     select { width:100%; margin:6px 0 14px; padding:8px; color:inherit;
       background:var(--figma-color-bg-secondary); border:1px solid var(--figma-color-border); border-radius:4px; }
     textarea {
-      width: 100%; min-height: 180px; padding: 8px;
+      width: 100%; min-height: 145px; padding: 8px;
       font-family: 'SF Mono', Menlo, monospace; font-size: 11px;
       border: 1px solid var(--figma-color-border);
       border-radius: 4px; background: var(--figma-color-bg-secondary);
@@ -85,10 +85,14 @@
   <select id="destination">
     <option value="">Добавить новый фрейм справа</option>
   </select>
+  <div style="display:grid;gap:8px;margin-bottom:12px">
+    <label><input id="clean" type="checkbox" checked> Очистить и переименовать слои</label>
+    <label><input id="system" type="checkbox" checked> Создать дизайн-систему и связать стили</label>
+  </div>
   <div class="panel active" id="panel-paste">
     <textarea id="json-input" placeholder='Вставьте UIDocument JSON сюда...&#10;&#10;{"version":"1.0","root":{...},"assets":{},"fonts":[]}'></textarea>
     <button id="btn-render-json">Рендерить</button>
-    <div class="hint">JSON должен соответствовать IR-схеме (version 1.0)</div>
+    <div class="hint">Один экран или два адаптива в одном JSON. Замена применяется к первому экрану.</div>
   </div>
 
   <div class="panel" id="panel-relay">
@@ -112,6 +116,7 @@
 
   <script>
     const $ = (s) => document.querySelector(s);
+    const options = () => ({ replaceId: $('#destination').value, clean: $('#clean').checked, system: $('#system').checked });
     const tabs = document.querySelectorAll('.tab');
     const panels = document.querySelectorAll('.panel');
 
@@ -141,7 +146,7 @@
       }
       showStatus('Рендерю…', 'info');
       $('#btn-render-json').disabled = true;
-      parent.postMessage({ pluginMessage: { type: 'RENDER_JSON', replaceId: $('#destination').value, doc: json } }, '*');
+      parent.postMessage({ pluginMessage: { type: 'RENDER_JSON', ...options(), doc: json } }, '*');
     });
 
     $('#btn-fetch-relay').addEventListener('click', () => {
@@ -169,7 +174,7 @@
       if (msg.type === 'RELAY_OK') {
         $('#json-input').value = JSON.stringify(msg.doc, null, 2);
         showStatus('Загружено. Рендерю…', 'info');
-        parent.postMessage({ pluginMessage: { type: 'RENDER_JSON', replaceId: $('#destination').value, doc: msg.doc } }, '*');
+        parent.postMessage({ pluginMessage: { type: 'RENDER_JSON', ...options(), doc: msg.doc } }, '*');
       }
 
       if (msg.type === 'DONE') {

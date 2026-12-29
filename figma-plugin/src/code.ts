@@ -1,8 +1,9 @@
 import { renderDocument } from './renderer';
-import { extractLocalStyles } from './postprocess';
+import { organize } from './organize';
+import { designSystem } from './postprocess';
 import type { UIDocument } from './types';
 
-figma.showUI(__html__, { width: 420, height: 560, themeColors: true });
+figma.showUI(__html__, { width: 420, height: 610, themeColors: true });
 
 function imports() {
   return figma.currentPage.children.filter((node): node is FrameNode =>
@@ -10,6 +11,7 @@ function imports() {
       (/^📄 .+ @ \d+×\d+$/.test(node.name) && node.children.length === 1 && node.children[0].name === 'Page')));
 }
 
+let busy = false;
 figma.ui.onmessage = async (msg: any) => {
   if (msg.type === 'GET_TARGETS') {
     const items = imports().map((node,index) => ({
@@ -19,33 +21,46 @@ figma.ui.onmessage = async (msg: any) => {
     return;
   }
   if (msg.type === 'RENDER_JSON') {
-    let pending: FrameNode | undefined;
+    if (busy) return;
+    busy = true;
+    const pending: FrameNode[] = [];
+    const created: BaseStyle[] = [];
     try {
       const previous = msg.replaceId ? imports().find(node => node.id === msg.replaceId) : undefined;
       if (msg.replaceId && !previous) throw Error('Фрейм недоступен. Откройте плагин заново.');
-      const doc: UIDocument = typeof msg.doc === 'string' ? JSON.parse(msg.doc) : msg.doc;
-      validateDocument(doc);
-
-      figma.ui.postMessage({ type: 'STATUS', status: 'rendering', message: 'Рендерю документ…' });
-
-      const result = await renderDocument(doc,previous);
-      pending = result.rootFrame;
-
-      figma.ui.postMessage({ type: 'STATUS', status: 'postprocessing', message: 'Извлекаю стили…' });
-      const styles = extractLocalStyles(result);
-
+      const input = typeof msg.doc === 'string' ? JSON.parse(msg.doc) : msg.doc;
+      const docs: UIDocument[] = Array.isArray(input?.documents) ? input.documents : [input];
+      if (!docs.length || docs.length>2) throw Error('Ожидается один или два экрана.');
+      docs.forEach(validateDocument);
+      let removed = 0, count = 0;
+      const replacements = new Set<string>();
+      for (const [index,doc] of docs.entries()) {
+        figma.ui.postMessage({type:'STATUS',message:`Создаю экран ${index+1} из ${docs.length} · ${doc.viewportWidth} px…`});
+        if (msg.clean) removed += organize(doc.root);
+        const result = await renderDocument(doc,index===0 ? previous : undefined);
+        pending.push(result.rootFrame);
+        count += result.nodeCount;
+        for (const f of result.fontReport.missing) replacements.add(f.family+' '+f.style+' → '+f.fallback);
+      }
+      let styles=0;
+      if (msg.system) {
+        figma.ui.postMessage({type:'STATUS',message:'Собираю дизайн-систему…'});
+        styles=await designSystem(docs,[...pending],pending,created);
+      }
       if (previous && !imports().some(node => node.id === msg.replaceId)) throw Error('Исходный фрейм изменился.');
-      figma.viewport.scrollAndZoomIntoView([pending]);
+      figma.viewport.scrollAndZoomIntoView(pending);
       if (previous) previous.remove();
-      pending = undefined;
-      const substitutions = result.fontReport.missing;
-      const examples = substitutions.slice(0, 3).map(f => f.family + ' ' + f.style + ' → ' + f.fallback);
+      pending.length=0;
+      created.length=0;
+      busy=false;
       figma.closePlugin(
-        `Создано слоёв: ${result.nodeCount}. Стилей: ${styles.colorStyles + styles.textStyles}.` +
-        (examples.length ? ` Замены шрифтов (${substitutions.length}): ${examples.join(', ')}` : '')
+        `Экранов: ${docs.length}. Слоёв: ${count}. Убрано обёрток: ${removed}. Стилей: ${styles}.` +
+        (replacements.size ? ' Замены: '+[...replacements].slice(0,3).join(', ') : '')
       );
     } catch (err: any) {
-      if (pending && !pending.removed) pending.remove();
+      busy=false;
+      for (const node of pending.reverse()) if (!node.removed) node.remove();
+      for (const style of created) style.remove();
       figma.ui.postMessage({ type: 'ERROR', message: err.message || String(err) });
       figma.notify(`❌ ${err.message || 'Ошибка'}`, { timeout: 4000 });
     }

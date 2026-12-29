@@ -1,9 +1,26 @@
 import type { UIDocument, UINode, UIColor, UIFontEntry } from '../../figma-plugin/src/types'
 
 // Chrome serializes this function into the isolated world. Keep helpers inside.
-export async function capture(full: boolean): Promise<{doc: UIDocument, skipped:number, limited:boolean} | {error:string}> {
+export async function capture(full: boolean, requestedWidth?:number, pixels=false): Promise<{
+  crops?:{id:string,x:number,y:number,width:number,height:number}[], rasterized?:number, doc: UIDocument, skipped:number, limited:boolean} | {error:string}> {
   const restore: Array<() => void> = []
   try {
+    if (requestedWidth) {
+      // Wait for media queries, web fonts and breakpoint-specific transitions.
+      const timeout = (ms:number)=>new Promise(resolve=>setTimeout(resolve,ms))
+      const until = Date.now()+1800
+      let previous = '', stable = 0
+      do {
+        await timeout(90)
+        const box = document.body.getBoundingClientRect()
+        const signature = [innerWidth,box.width,box.height,document.documentElement.scrollHeight].join(':')
+        stable = signature===previous ? stable+1 : 0
+        previous = signature
+      } while ((stable<2 || document.fonts?.status==='loading') && Date.now()<until)
+      const pending = Array.from(document.images).filter(img=>img.loading!=='lazy' && !img.complete && img.decode)
+      await Promise.race([Promise.allSettled(pending.map(img=>img.decode())),timeout(900)])
+    }
+    if (requestedWidth && innerWidth!==requestedWidth && document.documentElement.clientWidth!==requestedWidth) throw Error(`Ожидалось ${requestedWidth} px, получено ${innerWidth} px`)
     const html = document.documentElement
     const pageHeight = () => Math.max(innerHeight, html.scrollHeight, document.scrollingElement?.scrollHeight ?? 0)
     const pause = (ms:number) => new Promise<void>(resolve => setTimeout(resolve, ms))
@@ -66,6 +83,11 @@ export async function capture(full: boolean): Promise<{doc: UIDocument, skipped:
     const assets: Record<string,string> = {}
     const refs = new Map<string,string>()
     let skipped = 0
+    const failed = new Set<UINode>()
+    function unavailable(node:UINode) {
+      if (!failed.has(node)) skipped++
+      failed.add(node)
+    }
     const px = (value:string) => parseFloat(value) || 0
     const colors = new Map<string, UIColor>()
     let context: CanvasRenderingContext2D | null | undefined
@@ -206,7 +228,7 @@ export async function capture(full: boolean): Promise<{doc: UIDocument, skipped:
 
     // Only read pixels already available to this page. Never export signed image URLs.
     function image(el:HTMLImageElement|HTMLCanvasElement, node:UINode, background=false, fit=false) {
-      const key = el instanceof HTMLImageElement ? el.currentSrc || el.src : node.id
+      const key = el instanceof HTMLImageElement ? el.currentSrc || el.src : 'canvas:'+node.id
       let ref = refs.get(key)
       if (!ref) {
         try {
@@ -228,7 +250,7 @@ export async function capture(full: boolean): Promise<{doc: UIDocument, skipped:
           if (!background && el instanceof HTMLImageElement && !el.crossOrigin && el.naturalWidth &&
               /^https?:/.test(key) && new URL(key).origin!==location.origin) {
             queueImage(key,node,false,false)
-          } else skipped++
+          } else unavailable(node)
           return
         }
       }
@@ -239,6 +261,75 @@ export async function capture(full: boolean): Promise<{doc: UIDocument, skipped:
         node.imageRef = ref
       }
       stats.imageCount++
+    }
+
+    // Work in CSS pixels. A padded SVG/img has its own content box inside
+    // the hit target; only that inner box should scale with the graphic.
+    function contentBox(box:DOMRect,css:CSSStyleDeclaration) {
+      const x=px(css.borderLeftWidth)+px(css.paddingLeft)
+      const y=px(css.borderTopWidth)+px(css.paddingTop)
+      return new DOMRect(box.x+x,box.y+y,
+        Math.max(0,box.width-x-px(css.paddingRight)-px(css.borderRightWidth)),
+        Math.max(0,box.height-y-px(css.paddingBottom)-px(css.borderBottomWidth)))
+    }
+
+    function position(value:string,space:number) {
+      if (value==='center') return space/2
+      if (value==='right' || value==='bottom') return space
+      return value.endsWith('%') ? space*px(value)/100 : px(value)
+    }
+
+    function imageBox(area:DOMRect,w:number,h:number,size:string,offset:string) {
+      const [sx,sy='auto']=size.split(/\s+/)
+      const [left,top='50%']=offset.split(/\s+/)
+      const ratio=w/h
+      if (size==='contain' || size==='cover' || size==='scale-down') {
+        const scale=size==='cover'?Math.max(area.width/w,area.height/h):
+          Math.min(area.width/w,area.height/h,size==='scale-down'?1:Infinity)
+        w*=scale; h*=scale
+      } else if (size==='fill') {
+        w=area.width; h=area.height
+      } else {
+        if (sx!=='auto') w=position(sx,area.width)
+        if (sy!=='auto') h=position(sy,area.height)
+        if (sy==='auto') h=w/ratio
+        else if (sx==='auto') w=h*ratio
+      }
+      return new DOMRect(area.x+position(left,area.width-w),area.y+position(top,area.height-h),w,h)
+    }
+
+    function media(el:HTMLImageElement|HTMLCanvasElement|SVGSVGElement,node:UINode,box:DOMRect,css:CSSStyleDeclaration) {
+      const content=contentBox(box,css)
+      if (!content.width || !content.height) return
+      let bounds=content
+      if (el instanceof HTMLImageElement && el.naturalWidth && el.naturalHeight && css.objectFit) {
+        bounds=imageBox(content,el.naturalWidth,el.naturalHeight,css.objectFit,css.objectPosition || '50% 50%')
+      }
+      const inset=content.width!==box.width || content.height!==box.height
+      const crop=bounds.width>content.width || bounds.height>content.height
+      const wrapped=inset || bounds.width!==box.width || bounds.height!==box.height ||
+        node.fills.length || node.strokes.length || node.effects.length
+      let target=node
+      if (wrapped) {
+        let parent=node, origin=box
+        if (crop && inset) {
+          parent=layer('FRAME','Crop',content,box)
+          node.children.push(parent)
+          origin=content
+        }
+        if (crop || node.cornerRadius.some(Boolean)) parent.clipsContent=true
+        target=layer('FRAME','Artwork',bounds,origin)
+        parent.children.push(target)
+      }
+      if (el instanceof SVGSVGElement) {
+        target.type='VECTOR'
+        target.svg=serializeIcon(el,bounds)
+        if (Array.from(el.querySelectorAll('use')).some(use=>{
+          const href=use.getAttribute('href') || use.getAttribute('xlink:href')
+          return href && (!href.startsWith('#') || !document.getElementById(href.slice(1)))
+        })) unavailable(target)
+        target.name=el.getAttribute('aria-label') || el.id || el.classList[0] || 'Icon'
+      } else image(el,target)
     }
 
     function serializeIcon(el:SVGSVGElement, box:DOMRect) {
@@ -290,8 +381,15 @@ export async function capture(full: boolean): Promise<{doc: UIDocument, skipped:
       const mask = match(css.maskImage)
       const url = mask || match(css.backgroundImage)
       if (!url || !/^(https?:|data:image\/|blob:)/i.test(url)) return
-      queueImage(url,node,true,(mask?css.maskSize:css.backgroundSize)==='contain',
-        mask ? (color(css.backgroundColor).a ? css.backgroundColor : css.color) : undefined)
+      const origin=mask?css.maskOrigin:css.backgroundOrigin
+      let area=new DOMRect(0,0,node.width,node.height)
+      if (origin==='content-box') area=contentBox(area,css)
+      else if (origin==='padding-box') area=new DOMRect(px(css.borderLeftWidth),px(css.borderTopWidth),
+        node.width-px(css.borderLeftWidth)-px(css.borderRightWidth),node.height-px(css.borderTopWidth)-px(css.borderBottomWidth))
+      const size=(mask?css.maskSize:css.backgroundSize) || 'auto'
+      const offset=(mask?css.maskPosition:css.backgroundPosition) || '0% 0%'
+      queueImage(url,node,true,size==='contain',
+        mask ? (color(css.backgroundColor).a ? css.backgroundColor : css.color) : undefined,{area,size,offset})
     }
 
     // Generated icons have no DOM node. Restrict reconstruction to explicit
@@ -308,10 +406,21 @@ export async function capture(full: boolean): Promise<{doc: UIDocument, skipped:
         if (!glyph && !contentUrl && ![css.backgroundImage,css.maskImage].some(v=>v?.startsWith('url('))) continue
         const w = px(css.width) || (glyph ? px(css.fontSize) : node.width)
         const h = px(css.height) || (glyph ? px(css.fontSize) : node.height)
-        const x = css.left?.endsWith('px') ? px(css.left) : css.right?.endsWith('px') ?
-          node.width-w-px(css.right) : selector==='::before'?0:node.width-w
-        const y = css.top?.endsWith('px') ? px(css.top) : css.bottom?.endsWith('px') ?
-          node.height-h-px(css.bottom) : (node.height-h)/2
+        const abs = css.position==='absolute' || css.position==='fixed'
+        const p=node.padding
+        const host=getComputedStyle(el)
+        const center=host.justifyContent==='center' && !node.children.length
+        let x = abs && css.left?.endsWith('px') ? px(css.left) : abs && css.right?.endsWith('px') ?
+          node.width-w-px(css.right) : center ? (node.width+p.left-p.right-w)/2 :
+          selector==='::before'?p.left:node.width-p.right-w
+        let y = abs && css.top?.endsWith('px') ? px(css.top) : abs && css.bottom?.endsWith('px') ?
+          node.height-h-px(css.bottom) : (node.height+p.top-p.bottom-h)/2
+        x+=css.right?.endsWith('px') && abs ? -px(css.marginRight) : px(css.marginLeft)
+        y+=css.bottom?.endsWith('px') && abs ? -px(css.marginBottom) : px(css.marginTop)
+        if (css.transform && css.transform!=='none') {
+          const transform=new DOMMatrixReadOnly(css.transform)
+          x+=transform.e; y+=transform.f
+        }
         const icon = layer('FRAME','Icon '+selector,new DOMRect(x,y,w,h),new DOMRect())
         decorate(icon,css)
         if (contentUrl && /^(https?:|data:image\/|blob:)/i.test(contentUrl)) queueImage(contentUrl,icon,true,true)
@@ -321,7 +430,7 @@ export async function capture(full: boolean): Promise<{doc: UIDocument, skipped:
       }
     }
 
-    function queueImage(url:string,node:UINode,background:boolean,fit:boolean,tint?:string) {
+    function queueImage(url:string,node:UINode,background:boolean,fit:boolean,tint?:string,layout?:{area:DOMRect,size:string,offset:string}) {
       backgrounds.push(async()=>{
         const img = new Image()
         img.crossOrigin = 'anonymous'
@@ -330,19 +439,23 @@ export async function capture(full: boolean): Promise<{doc: UIDocument, skipped:
         try {
           await Promise.race([img.decode(),pause(2500)])
           if (!img.naturalWidth) throw Error()
-          if (tint) {
+          if (layout && (tint || Math.max(node.width,node.height)<=512)) {
+            const b=imageBox(layout.area,img.naturalWidth,img.naturalHeight,layout.size,layout.offset)
             const canvas = document.createElement('canvas')
             canvas.width = Math.min(2048,Math.ceil(node.width*3))
             canvas.height = Math.min(2048,Math.ceil(node.height*3))
             const ctx = canvas.getContext('2d')!
-            ctx.drawImage(img,0,0,canvas.width,canvas.height)
-            ctx.globalCompositeOperation = 'source-in'
-            ctx.fillStyle = tint
-            ctx.fillRect(0,0,canvas.width,canvas.height)
-            node.fills = []
-            image(canvas,node,true,fit)
+            ctx.scale(canvas.width/node.width,canvas.height/node.height)
+            ctx.drawImage(img,b.x,b.y,b.width,b.height)
+            if (tint) {
+              ctx.globalCompositeOperation = 'source-in'
+              ctx.fillStyle = tint
+              ctx.fillRect(0,0,node.width,node.height)
+              node.fills = []
+            }
+            image(canvas,node,true,false)
           } else image(img,node,background,fit)
-        } catch { skipped++ }
+        } catch { unavailable(node) }
       })
     }
 
@@ -376,7 +489,7 @@ export async function capture(full: boolean): Promise<{doc: UIDocument, skipped:
       node.padding = {top:px(css.paddingTop),right:px(css.paddingRight),bottom:px(css.paddingBottom),left:px(css.paddingLeft)}
       node.itemSpacing = px(css.flexDirection==='column' ? css.rowGap : css.columnGap)
       weights.set(node,px(css.zIndex))
-      node.clipsContent = [css.overflowX,css.overflowY].some(v=>['hidden','clip','scroll','auto'].includes(v))
+      node.clipsContent = [css.overflowX || css.overflow,css.overflowY || css.overflow].some(v=>['hidden','clip','scroll','auto'].includes(v))
       const bg = color(css.backgroundColor)
       if (bg.a) node.fills.push({type:'SOLID',color:bg})
       const radius = (s:string) => {
@@ -398,12 +511,82 @@ export async function capture(full: boolean): Promise<{doc: UIDocument, skipped:
       }
     }
 
+    const closedPanels=new Set(Array.from(document.querySelectorAll('[aria-expanded="false"][aria-controls]'))
+      .flatMap(el=>(el.getAttribute('aria-controls') || '').split(/\s+/)))
+    // Don't promote descendants of collapsed drawers into the visible parent.
+    function hidden(el:Element, css:CSSStyleDeclaration, box:DOMRect) {
+      if (css.display==='none' || css.visibility==='hidden' || css.visibility==='collapse' ||
+          css.opacity==='0' || css.contentVisibility==='hidden') return true
+      if (el.id && closedPanels.has(el.id) && !el.matches('[aria-expanded]')) return true
+      if (css.display==='contents') return false
+      if (css.clipPath==='inset(50%)' || css.clipPath==='inset(100%)' ||
+          css.clip==='rect(0px, 0px, 0px, 0px)') return true
+      const clipped=(axis:string)=>['hidden','clip','auto','scroll'].includes(axis)
+      if ((!box.width && clipped(css.overflowX || css.overflow)) ||
+          (!box.height && clipped(css.overflowY || css.overflow))) return true
+      if (el.matches('nav,aside,[role="navigation"],[role="menu"],[role="dialog"],[class*="menu" i],[class*="drawer" i]')) {
+        if (el.matches('[inert],[aria-hidden="true"]')) return true
+        // A closed drawer translated below the viewport is still inside a long page.
+        if (css.position==='fixed' && (box.top>=innerHeight || box.bottom<=0)) return true
+      }
+      return false
+    }
+
+    function clippedByParent(el:Element,box:DOMRect) {
+      for (let ancestor=el.parentElement; ancestor && ancestor!==document.body; ancestor=ancestor.parentElement) {
+        const css=getComputedStyle(ancestor)
+        const bounds=ancestor.getBoundingClientRect()
+        if (hidden(ancestor,css,bounds)) return true
+        if (css.display==='contents') continue
+        if (['hidden','clip','auto','scroll'].includes(css.overflowY || css.overflow) &&
+            (box.bottom<=bounds.top || box.top>=bounds.bottom)) return true
+        if (['hidden','clip','auto','scroll'].includes(css.overflowX || css.overflow) &&
+            (box.right<=bounds.left || box.left>=bounds.right)) return true
+      }
+      return false
+    }
+
+    // z-index on a child cannot escape the parent's stacking context.
+    const owners=new Map<UINode,Element>()
+    const stacks=new Map<UINode,number[]>()
+    function stack(el:Element) {
+      const path:number[]=[]
+      for (let current:Element|null=el; current; current=current.parentElement) {
+        const css=getComputedStyle(current)
+        if ((css.zIndex && css.zIndex!=='auto') || ['fixed','sticky'].includes(css.position) ||
+            (css.transform && css.transform!=='none') || css.isolation==='isolate' || Number(css.opacity || 1)<1)
+          path.unshift(px(css.zIndex))
+      }
+      return path
+    }
+    function compareOverlays(a:UINode,b:UINode) {
+      const first=owners.get(a), second=owners.get(b)
+      if (first && second && document.elementsFromPoint) {
+        const left=Math.max(a.x,b.x,0), right=Math.min(a.x+a.width,b.x+b.width,innerWidth)
+        const top=Math.max(a.y,b.y,0), bottom=Math.min(a.y+a.height,b.y+b.height,innerHeight)
+        if (right>left && bottom>top) {
+          const elements=document.elementsFromPoint((left+right)/2,(top+bottom)/2)
+          const i=elements.findIndex(el=>first.contains(el)), j=elements.findIndex(el=>second.contains(el))
+          if (i>=0 && j>=0 && i!==j) return j-i
+        }
+      }
+      const x=stacks.get(a) || [], y=stacks.get(b) || []
+      for(let i=0;i<Math.max(x.length,y.length);i++){
+        const diff=(x[i]||0)-(y[i]||0)
+        if (diff) return diff
+      }
+      return 0
+    }
+
     function walk(el:Element, parent:DOMRect, container:UINode, snapshot=false) {
       if (!snapshot && overlays.has(el)) return
-      if (el.matches('script,style,template,noscript,head,textarea,select,iframe')) return
+      if (el.matches('script,style,template,noscript,head,textarea,select') ||
+          (el.localName==='iframe' && !pixels)) return
       const css = getComputedStyle(el)
-      if (css.display==='none' || css.visibility!=='visible' || css.opacity==='0') return
       const box = el.getBoundingClientRect()
+      if (hidden(el,css,box)) return
+      if (css.position==='fixed' && box.width && box.height &&
+          (box.left>=innerWidth || box.right<=0 || box.top>=innerHeight || box.bottom<=0)) return
       const visible = inside(box)
       const tag = el.localName
       if (tag==='svg' && !visible) return
@@ -411,17 +594,22 @@ export async function capture(full: boolean): Promise<{doc: UIDocument, skipped:
       if (!visible && !children.length) return
       const node = visible ? layer('FRAME',el.id || el.classList[0] || tag,box,parent) : container
       if (visible) {
+        node.meta = {tagName:tag,role:el.getAttribute('role') || undefined,
+          label:(el.getAttribute('aria-label') || el.getAttribute('alt') || '').trim().slice(0,60) || undefined}
         decorate(node,css)
         // Enlarge only the exported frames, leaving the live layout untouched.
         if (expanded.has(el)) node.height += extra
         if (full && el === document.body && !expanded.has(el) && node.clipsContent)
           node.height = Math.max(node.height,area.bottom-box.top)
-        if (el instanceof HTMLImageElement || el instanceof HTMLCanvasElement) image(el,node)
         container.children.push(node)
-        if (el instanceof SVGSVGElement) {
-          node.type = 'VECTOR'
-          node.svg = serializeIcon(el,box)
-          node.name = el.getAttribute('aria-label') || el.id || el.classList[0] || 'Icon'
+        if (tag==='iframe') {
+          node.fills=[]
+          node.name='Embedded widget'
+          unavailable(node)
+          return
+        }
+        if (el instanceof SVGSVGElement || el instanceof HTMLImageElement || el instanceof HTMLCanvasElement) {
+          media(el,node,box,css)
           return
         }
         if (node.type==='FRAME') queueBackground(css,node)
@@ -450,10 +638,15 @@ export async function capture(full: boolean): Promise<{doc: UIDocument, skipped:
         let ancestor = el.parentElement
         while (ancestor && !overlays.has(ancestor) && getComputedStyle(ancestor).opacity!=='0')
           ancestor = ancestor.parentElement
-        if (ancestor) continue
+        if (ancestor || clippedByParent(el,el.getBoundingClientRect())) continue
         const index = floating.children.length
         walk(el,area,floating,true)
-        if (floating.children[index]) overlays.set(el,floating.children[index])
+        const overlay=floating.children[index]
+        if (overlay) {
+          overlays.set(el,overlay)
+          owners.set(overlay,el)
+          stacks.set(overlay,stack(el))
+        }
       }
     }
     let pane = full && pageHeight()<=innerHeight+16 ? mainPane() : undefined
@@ -467,9 +660,11 @@ export async function capture(full: boolean): Promise<{doc: UIDocument, skipped:
       const pending = Array.from(document.images).filter(img => !img.complete && typeof img.decode === 'function')
       await Promise.race([Promise.allSettled([document.fonts?.ready, ...pending.map(img=>img.decode())]),pause(1200)])
     }
+    // Some support widgets are inserted during lazy loading.
+    if (full && pixels) snapshotOverlays()
     for (let el:Element|null = pane ?? null; el; el=el.parentElement) expanded.add(el)
     extra = pane ? Math.max(0,pane.scrollHeight-pane.clientHeight) : 0
-    const width = full ? Math.max(innerWidth,html.scrollWidth,document.scrollingElement?.scrollWidth ?? 0) : innerWidth
+    const width = requestedWidth ?? (full ? Math.max(innerWidth,html.scrollWidth,document.scrollingElement?.scrollWidth ?? 0) : innerWidth)
     const height = full ? pageHeight()+extra : innerHeight
     area = new DOMRect(full ? -scrollX : 0, full ? -scrollY : 0, width, height)
     root.width = width
@@ -478,9 +673,21 @@ export async function capture(full: boolean): Promise<{doc: UIDocument, skipped:
     const bg = color(getComputedStyle(html).backgroundColor)
     if (bg.a) root.fills.push({type:'SOLID',color:bg})
     walk(document.body,area,root)
-    root.children.push(...floating.children.sort((a,b)=>(weights.get(a)||0)-(weights.get(b)||0)))
+    root.children.push(...floating.children.sort(compareOverlays))
     await Promise.all(backgrounds.map(load=>load()))
-    return {doc:{version:'1.0',url:location.origin,capturedAt:new Date().toISOString(),
+    // Only request bounded, visible leaf regions. No full screenshot in the JSON.
+    const crops:{id:string,x:number,y:number,width:number,height:number}[]=[]
+    function collect(n:UINode, left:number, top:number) {
+      const x=left+n.x, y=top+n.y
+      if (failed.has(n) && !n.children.length && crops.length<24 && n.width>=2 && n.height>=2 &&
+          x>=0 && y>=0 && x+n.width<=innerWidth+0.5 && y+n.height<=innerHeight+0.5 &&
+          n.width*n.height<innerWidth*innerHeight*0.65) {
+        crops.push({id:n.id,x:x+scrollX,y:y+scrollY,width:n.width,height:n.height})
+      }
+      for (const child of n.children) collect(child,x,y)
+    }
+    if (pixels && failed.size) collect(root,area.left,area.top)
+    return {crops,doc:{version:'1.0',url:location.origin,capturedAt:new Date().toISOString(),
       viewportWidth:width,viewportHeight:height,root,assets,fonts:[...fonts.values()],stats},skipped,limited}
   } catch (e) {
     return {error:String(e)}
