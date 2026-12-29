@@ -35,6 +35,12 @@ function styleScore(style: string, weight: number, italic: boolean): number {
   return 0;
 }
 
+function normalizeFamily(family: string): string {
+  return family.toLowerCase()
+    .replace(/\b(thin|extra\s*light|light|regular|book|medium|semi\s*bold|demi\s*bold|bold|extra\s*bold|black|heavy|italic|oblique)\b/g, '')
+    .replace(/\s+/g, ' ').trim();
+}
+
 export async function loadAllFonts(doc: UIDocument): Promise<FontLoadReport> {
   const report: FontLoadReport = { loaded: [], missing: [], resolved: {} };
   const seen = new Set<string>();
@@ -50,7 +56,10 @@ export async function loadAllFonts(doc: UIDocument): Promise<FontLoadReport> {
     if (seen.has(key)) continue;
     seen.add(key);
 
-    const familyFonts = available.filter(item => item.fontName.family.toLowerCase() === font.family.toLowerCase());
+    const familyFonts = available.filter(item =>
+      item.fontName.family.toLowerCase() === font.family.toLowerCase() ||
+      normalizeFamily(item.fontName.family) === normalizeFamily(font.family)
+    );
     const italic = /italic|oblique/i.test(font.style);
     const candidate = familyFonts
       .map(item => ({ item, score: styleScore(item.fontName.style, font.weight, italic) }))

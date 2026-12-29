@@ -170,8 +170,12 @@ export async function capture(full: boolean): Promise<{doc: UIDocument, skipped:
         : css.textTransform === 'lowercase' ? raw.toLowerCase() : raw
       const families = css.fontFamily.split(',').map(name=>name.trim().replace(/["']/g,''))
         .filter(name=>name && !/^(sans-serif|serif|system-ui|ui-sans-serif|monospace|-apple-system|BlinkMacSystemFont)$/i.test(name))
-      const [family='Inter',...fallbacks] = families
-      const weight = Math.max(100, Math.min(900, Math.round((px(css.fontWeight)||400)/100)*100))
+      const [rawFamily='Inter',...fallbacks] = families
+      const suffixWeights: Record<string, number> = {'thin':100,'extra light':200,'light':300,'regular':400,'book':400,'medium':500,'semi bold':600,'demi bold':600,'bold':700,'extra bold':800,'black':900,'heavy':900}
+      const suffix = rawFamily.match(/\s+(thin|extra\s+light|light|regular|book|medium|semi\s+bold|demi\s+bold|bold|extra\s+bold|black|heavy)$/i)?.[1]
+      const family = suffix ? rawFamily.slice(0, -suffix.length).trim() : rawFamily
+      const cssWeight = px(css.fontWeight)||400
+      const weight = Math.max(100, Math.min(900, Math.round((suffix && cssWeight === 400 ? suffixWeights[suffix.toLowerCase()] : cssWeight)/100)*100))
       const italic = /italic|oblique/.test(css.fontStyle)
       const style = ['','Thin','Extra Light','Light','Regular','Medium','Semi Bold','Bold','Extra Bold','Black'][weight/100] + (italic?' Italic':'')
       const line = px(css.lineHeight)
