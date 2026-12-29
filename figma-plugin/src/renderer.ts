@@ -238,6 +238,9 @@ async function buildNode(
   // Auto Layout
   if (node.layoutMode !== 'NONE') {
     frame.layoutMode = node.layoutMode;
+    frame.primaryAxisSizingMode = 'FIXED';
+    frame.counterAxisSizingMode = 'FIXED';
+    frame.resize(Math.max(1,node.width),Math.max(1,node.height));
     frame.primaryAxisAlignItems = node.primaryAxisAlign === 'SPACE_BETWEEN'
       ? 'SPACE_BETWEEN'
       : node.primaryAxisAlign;
@@ -252,11 +255,24 @@ async function buildNode(
   parent.appendChild(frame);
 
   // Дети
+  const placed: Array<{source:UINode, layer:SceneNode}> = [];
   for (const child of node.children) {
-    await buildNode(child, frame, assets, fontReport, counters);
+    const layer = await buildNode(child, frame, assets, fontReport, counters);
+    if (layer && node.layoutMode !== 'NONE') placed.push({source:child,layer});
   }
 
   applyLayoutSizing(frame, node);
+  // A fallback font or pixel rounding can move every following icon.
+  // Keep Auto Layout only where the actual Figma positions agree with the DOM.
+  if (node.layoutMode !== 'NONE' && (placed.length !== node.children.length ||
+      placed.some(({source,layer}) => Math.abs(layer.x-source.x)>0.5 || Math.abs(layer.y-source.y)>0.5))) {
+    frame.layoutMode = 'NONE';
+    frame.resize(Math.max(1,node.width),Math.max(1,node.height));
+    for (const {source,layer} of placed) {
+      layer.x=source.x;
+      layer.y=source.y;
+    }
+  }
   return frame;
 }
 

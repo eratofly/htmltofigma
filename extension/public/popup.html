@@ -6,6 +6,8 @@
   body{width:304px;margin:20px;font:14px/1.45 system-ui;color:#191a26}
   h1{font-size:21px;letter-spacing:-.7px;margin:0 0 16px}
   select,button{box-sizing:border-box;width:100%;padding:11px;border:1px solid #dedde7;border-radius:9px;font:inherit;background:white;color:inherit}
+  label{font-size:13px}
+  #height{width:72px;margin:4px 0 12px 8px;padding:5px;border:1px solid #dedde7;border-radius:6px}
   button{font-weight:600;cursor:pointer;margin-top:8px}
   #capture{background:#5639dc;color:white;border-color:transparent}
   button:hover{filter:brightness(.93)}
@@ -14,6 +16,14 @@
   #status{color:#383451;white-space:pre-line}
 </style>
 <h1>HTML2Figma</h1>
+<select id="sizes" aria-label="Ширина экрана" style="margin-bottom:8px">
+  <option value="">Текущая ширина</option>
+  <option value="1920,370">Оба экрана · 1920 и 370 px</option>
+  <option value="1920">Десктоп · 1920 px</option>
+  <option value="370">Мобильный · 370 px</option>
+</select>
+<div id="mobile" hidden><label>Высота экрана, px <input type="number" id="height" min="320" max="2000" value="812" required></label></div>
+<div id="fallback" hidden style="margin-bottom:10px"><label><input id="pixels" type="checkbox" checked> Сохранять видимые виджеты и недоступные картинки как PNG</label></div>
 <select id="mode" aria-label="Область захвата">
   <option value="full">Вся страница</option>
   <option value="viewport">Видимая область</option>
@@ -25,6 +35,6 @@
   <button id="save">Скачать JSON</button>
   <p>В плагине Figma откройте «Вставить JSON» и вставьте скопированный текст.</p>
 </section>
-<p>Обработка локальная. JSON может содержать личные данные со страницы.</p>
+<p>Для адаптивов временно включается отладка вкладки. Закройте DevTools перед захватом. Обработка локальная. JSON может содержать личные данные со страницы.</p>
 <script type="module" src="popup.js"></script>
 </html>

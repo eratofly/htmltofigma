@@ -69,7 +69,7 @@ export interface UINode {
   vectorPath?: string;
   svg?: string;
   children: UINode[];
-  meta?: { tagName?: string; className?: string; htmlId?: string };
+  meta?: { role?: string; label?: string; tagName?: string; className?: string; htmlId?: string };
 }
 
 export interface UIFontEntry {

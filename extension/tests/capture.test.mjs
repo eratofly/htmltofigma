@@ -180,3 +180,72 @@ test('icon font is exported as pixels instead of a private-use character',async(
   assert.equal(doc.stats.imageCount,1)
   assert.equal(doc.stats.textCount,0)
 })
+
+test('padded SVG keeps its outer target and inner art dimensions',async()=>{
+  const run=page('<svg style="padding:8px"><circle cx="12" cy="12" r="10"/></svg>',w=>{
+    w.document.querySelector('svg').getBoundingClientRect=()=>new w.DOMRect(30,40,40,40)
+  })
+  const {doc}=await run(false)
+  const target=doc.root.children[0].children[0]
+  assert.equal(target.width,40)
+  const art=target.children[0]
+  assert.deepEqual([art.x,art.y,art.width,art.height],[8,8,24,24])
+  assert.match(art.svg,/width="24"/)
+})
+
+test('object-fit contain uses image proportions and asymmetric padding',async()=>{
+  const run=page('<img style="padding:4px 8px;object-fit:contain;object-position:50% 50%" src="/logo">',w=>{
+    const img=w.document.images[0]
+    Object.defineProperties(img,{naturalWidth:{value:40},naturalHeight:{value:20}})
+    img.getBoundingClientRect=()=>new w.DOMRect(0,0,48,48)
+    w.HTMLCanvasElement.prototype.getContext=()=>({drawImage(){}})
+    w.HTMLCanvasElement.prototype.toDataURL=()=>'data:image/png;base64,AAAA'
+  })
+  const {doc}=await run(false)
+  const art=doc.root.children[0].children[0].children[0]
+  assert.deepEqual([art.x,art.y,art.width,art.height],[8,16,32,16])
+})
+
+test('centered CSS icon keeps transparent padding inside the background',async()=>{
+  const draws=[]
+  const run=page('<div style="background-image:url(https://demo.test/icon.png);background-size:20px 20px;background-position:50% 50%"></div>',w=>{
+    w.document.querySelector('div').getBoundingClientRect=()=>new w.DOMRect(0,0,44,44)
+    w.Image=class {
+      naturalWidth=20
+      naturalHeight=20
+      async decode(){}
+    }
+    w.HTMLCanvasElement.prototype.getContext=()=>({scale(){},drawImage(img,...args){draws.push(args)}})
+    w.HTMLCanvasElement.prototype.toDataURL=()=>'data:image/png;base64,AAAA'
+  })
+  const {doc}=await run(false)
+  assert.deepEqual(draws[0],[12,12,20,20])
+  assert.equal(doc.stats.imageCount,1)
+})
+
+test('collapsed menu cannot promote its text or fixed descendants above the hero',async()=>{
+  const run=page(`<div id="collapsed" style="overflow:hidden"><div id="products"></div>
+    <div style="position:fixed" id="search"></div></div>
+    <button aria-controls="panel" aria-expanded="false"></button>
+    <div id="panel" style="position:fixed"><div id="prices"></div></div>
+    <main id="hero"></main>`,w=>{
+    w.document.querySelector('#collapsed').getBoundingClientRect=()=>new w.DOMRect(0,40,370,0)
+  })
+  const {doc}=await run(true)
+  assert.doesNotMatch(JSON.stringify(doc),/products|search|prices/)
+  assert.match(JSON.stringify(doc),/hero/)
+})
+test('overlapping fixed widgets follow the browser paint order',async()=>{
+  const run=page('<div id="cookies" style="position:fixed"></div><div id="gifts" style="position:fixed"></div>',w=>{
+    w.document.elementsFromPoint=()=>[w.document.querySelector('#cookies'),w.document.querySelector('#gifts')]
+  })
+  const {doc}=await run(false)
+  assert.equal(doc.root.children.at(-1).name,'cookies')
+})
+test('only visible widget areas become PNG candidates and only when enabled',async()=>{
+  const run=page('<iframe style="position:fixed"></iframe><iframe data-y="1550"></iframe>')
+  const enabled=await run(true,undefined,true)
+  assert.equal(enabled.crops.length,1)
+  assert.equal(enabled.crops[0].width,200)
+  assert.equal((await run(true)).crops.length,0)
+})

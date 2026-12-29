@@ -1,79 +1,153 @@
-import type { RenderResult } from './renderer';
+import type { UIDocument, UINode } from './types';
 
-interface ColorKey {
-  r: number; g: number; b: number; a: number;
-}
-
-function colorKey(c: RGB | RGBA): string {
-  const r = Math.round((c.r as number) * 255);
-  const g = Math.round((c.g as number) * 255);
-  const b = Math.round((c.b as number) * 255);
-  const a = 'a' in c ? Math.round((c.a as number) * 100) : 100;
-  return `${r},${g},${b},${a}`;
-}
-
-function colorName(c: RGB | RGBA): string {
-  const r = Math.round((c.r as number) * 255);
-  const g = Math.round((c.g as number) * 255);
-  const b = Math.round((c.b as number) * 255);
-  return `Color/${r}-${g}-${b}`;
-}
-
-export function extractLocalStyles(result: RenderResult): {
-  colorStyles: number;
-  textStyles: number;
-} {
-  const colorMap = new Map<string, { paint: Paint; name: string; style: PaintStyle | null }>();
-  const textStylesCreated = new Set<string>();
-  let colorStylesCount = 0;
-  let textStylesCount = 0;
-
-  const walk = (node: SceneNode) => {
-    // Цвета из fills
-    if ('fills' in node && Array.isArray((node as any).fills)) {
-      for (const fill of (node as any).fills) {
-        if (fill.type === 'SOLID' && fill.visible !== false) {
-          const key = colorKey(fill.color);
-          if (!colorMap.has(key)) {
-            const style = figma.createPaintStyle();
-            style.name = colorName(fill.color);
-            style.paints = [fill];
-            colorMap.set(key, { paint: fill, name: style.name, style });
-            colorStylesCount++;
-          }
-        }
-      }
-    }
-
-    // Текстовые стили
-    if (node.type === 'TEXT') {
-      const text = node as TextNode;
-      const font = text.fontName as FontName;
-      const size = text.fontSize;
-      if (typeof size === 'number') {
-        const key = `${font.family}|${font.style}|${size}`;
-        if (!textStylesCreated.has(key)) {
-          const style = figma.createPaintStyle; // нет, это для paint
-          const ts = figma.createTextStyle();
-          ts.name = `Type/${font.family} ${font.style} ${size}`;
-          ts.fontName = font;
-          ts.fontSize = size;
-          const lh = text.lineHeight;
-          if (lh && (lh as any).unit === 'PIXELS') {
-            ts.lineHeight = { value: (lh as any).value, unit: 'PIXELS' };
-          }
-          textStylesCreated.add(key);
-          textStylesCount++;
-        }
-      }
-    }
-
-    if ('children' in node) {
-      for (const child of (node as any).children) walk(child);
-    }
+// One catalog for the complete batch. Reuse matching local styles on repeat imports.
+export async function designSystem(documents: UIDocument[], roots: FrameNode[], pending: FrameNode[], created:BaseStyle[]) {
+  const prefix = 'HTML2Figma/' + documents[0].url.replace(/^https?:\/\//,'').split('/')[0] + '/';
+  const paints = new Map<string,PaintStyle>();
+  const types = new Map<string,TextStyle>();
+  const effects = new Map<string,EffectStyle>();
+  const spacing = new Map<number,number>(), radii = new Map<number,number>();
+  const count = (map:Map<number,number>,value:number)=>{
+    if (value>0) map.set(value,(map.get(value)||0)+1);
   };
+  function scan(n:UINode) {
+    for (const value of Object.values(n.padding || {})) count(spacing,value);
+    count(spacing,n.itemSpacing);
+    for (const r of new Set(n.cornerRadius)) count(radii,r);
+    n.children.forEach(scan);
+  }
+  documents.forEach(d=>scan(d.root));
+  const [localPaint,localText,localEffect] = await Promise.all([
+    figma.getLocalPaintStylesAsync(),figma.getLocalTextStylesAsync(),figma.getLocalEffectStylesAsync()
+  ]);
+  const hex = (p:SolidPaint) => '#'+[p.color.r,p.color.g,p.color.b,...((p.opacity??1)<1?[p.opacity!]:[])]
+    .map(v=>Math.round(255*v).toString(16).padStart(2,'0')).join('').toUpperCase();
+  const textKey = (f:FontName,size:number,line:LineHeight,letter:LetterSpacing) =>
+    [f.family,f.style,size,line.unit==='AUTO'?'auto':line.value+line.unit,letter.value+letter.unit].join(' ');
+  function paintStyle(p:SolidPaint) {
+    const id = hex(p);
+    let style = paints.get(id);
+    if (!style) {
+      style = localPaint.find(s=>s.name.startsWith(prefix) && s.paints.length===1 &&
+        s.paints[0].type==='SOLID' && s.paints[0].visible!==false && hex(s.paints[0])===id);
+      if (!style) {
+        style=figma.createPaintStyle(); created.push(style);
+        style.name=prefix+'Colors/'+id; style.paints=[p];
+      }
+      paints.set(id,style);
+    }
+    return style;
+  }
+  async function visit(n:SceneNode) {
+    if (n.type==='TEXT' && typeof n.fontSize==='number' && n.fontName!==figma.mixed &&
+        n.lineHeight!==figma.mixed && n.letterSpacing!==figma.mixed) {
+      const id=textKey(n.fontName,n.fontSize,n.lineHeight,n.letterSpacing);
+      let style=types.get(id);
+      if (!style) {
+        style=localText.find(s=>s.name.startsWith(prefix) && textKey(s.fontName,s.fontSize,s.lineHeight,s.letterSpacing)===id);
+        if (!style) {
+          style=figma.createTextStyle(); created.push(style);
+          style.name=prefix+'Type/'+id; style.fontName=n.fontName; style.fontSize=n.fontSize;
+          style.lineHeight=n.lineHeight; style.letterSpacing=n.letterSpacing;
+        }
+        types.set(id,style);
+      }
+      await n.setTextStyleIdAsync(style.id);
+    }
+    if ('fills' in n && Array.isArray(n.fills) && n.fills.length===1) {
+      const p=n.fills[0];
+      if (p.type==='SOLID' && p.visible!==false && p.opacity!==0) await n.setFillStyleIdAsync(paintStyle(p).id);
+    }
+    if ('strokes' in n && n.strokes.length===1) {
+      const p=n.strokes[0];
+      if (p.type==='SOLID' && p.visible!==false && p.opacity!==0) await n.setStrokeStyleIdAsync(paintStyle(p).id);
+    }
+    if ('effects' in n && n.effects.length) {
+      const id=JSON.stringify(n.effects);
+      let style=effects.get(id);
+      if (!style) {
+        style=localEffect.find(s=>s.name.startsWith(prefix) && JSON.stringify(s.effects)===id);
+        if (!style) {
+          style=figma.createEffectStyle(); created.push(style);
+          style.name=prefix+'Effects/'+n.effects[0].type+' '+(localEffect.length+effects.size+1);
+          style.effects=n.effects;
+        }
+        effects.set(id,style);
+      }
+      await n.setEffectStyleIdAsync(style.id);
+    }
+    if ('children' in n) for (const child of n.children) await visit(child);
+  }
+  for (const root of roots) for (const child of root.children) await visit(child);
 
-  walk(result.rootFrame);
-
-  return { colorStyles: colorStylesCount, textStyles: textStylesCount };
+  const board=figma.createFrame();
+  pending.push(board);
+  figma.currentPage.appendChild(board);
+  board.name='Design System / '+prefix.split('/')[1];
+  board.x=Math.max(...figma.currentPage.children.filter(n=>n.id!==board.id).map(n=>n.x+n.width))+120;
+  board.y=roots[0].y;
+  const ink={r:0.09,g:0.1,b:0.17};
+  const label=(chars:string,x:number,y:number,size=14)=>{
+    const text=figma.createText();
+    board.appendChild(text);
+    text.fontName={family:'Inter',style:'Regular'};
+    text.fontSize=size; text.characters=chars; text.x=x; text.y=y;
+    text.fills=[{type:'SOLID',color:ink}];
+    return text;
+  };
+  let y=40;
+  label('Design System',40,y,34); y+=55;
+  label(documents.map(d=>d.viewportWidth+' px').join('   /   '),40,y); y+=48;
+  function heading(title:string) {label(title,40,y,22); y+=44;}
+  function sample(x:number,w:number,h:number) {
+    const rect=figma.createRectangle(); board.appendChild(rect);
+    rect.x=x; rect.y=y; rect.resize(w,h); rect.cornerRadius=6;
+    rect.fills=[{type:'SOLID',color:{r:0.32,g:0.26,b:0.84}}];
+    return rect;
+  }
+  let i=0;
+  if (paints.size) {
+    heading('Colors · '+paints.size);
+    for (const [id,style] of paints) {
+      const x=40+(i%6)*144;
+      const rect=sample(x,126,56);
+      rect.strokes=[{type:'SOLID',color:ink,opacity:0.12}];
+      await rect.setFillStyleIdAsync(style.id);
+      label(id,x,y+65);
+      if (++i%6===0) y+=108;
+    }
+    if (i%6) y+=108;
+  }
+  if (types.size) {
+    heading('Typography · '+types.size);
+    for (const style of [...types.values()].sort((a,b)=>b.fontSize-a.fontSize)) {
+      label(style.name.slice((prefix+'Type/').length),40,y,13); y+=23;
+      const demo=label('Aa Бб 0123',40,y);
+      await demo.setTextStyleIdAsync(style.id);
+      y+=demo.height+26;
+    }
+  }
+  for (const [title,map] of [['Spacing',spacing],['Corner radius',radii]] as const) {
+    if (!map.size) continue;
+    heading(title);
+    for (const [v,freq] of [...map].sort((a,b)=>a[0]-b[0])) {
+      label(Math.round(v*100)/100+' px  × '+freq,40,y+6);
+      if (map===spacing) sample(210,Math.min(v,660),16).cornerRadius=0;
+      else sample(210,78,32).cornerRadius=Math.min(v,16);
+      y+=46;
+    }
+    y+=18;
+  }
+  if (effects.size) {
+    heading('Effects');
+    for (const style of effects.values()) {
+      label(style.name.slice((prefix+'Effects/').length),40,y+12);
+      const rect=sample(300,144,42);
+      rect.fills=[{type:'SOLID',color:{r:1,g:1,b:1}}];
+      await rect.setEffectStyleIdAsync(style.id);
+      y+=80;
+    }
+  }
+  board.resize(Math.max(930,...board.children.map(n=>n.x+n.width+40)),y+32);
+  return paints.size+types.size+effects.size;
 }
