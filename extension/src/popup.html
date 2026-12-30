@@ -9,7 +9,12 @@
   label{font-size:13px}
   #height{width:72px;margin:4px 0 12px 8px;padding:5px;border:1px solid #dedde7;border-radius:6px}
   button{font-weight:600;cursor:pointer;margin-top:8px}
-  #capture{background:#5639dc;color:white;border-color:transparent}
+  #capture,#copy{background:#5639dc;color:white;border-color:transparent}
+  section:not([hidden]){border-top:1px solid #ddd9ed;padding-top:5px}
+  body:has(section:not([hidden])) #capture{background:white;color:#5639dc;border-color:#cfc6fb}
+  #copy{font-size:15px;box-shadow:0 3px 9px #5639dc33}
+  #copy.copied{background:#087648;border-color:#087648;box-shadow:0 0 0 3px #bbf7d0}
+  #copy:focus-visible{outline:3px solid #b5aaf8;outline-offset:2px}
   button:hover{filter:brightness(.93)}
   :disabled{opacity:.55;cursor:wait}
   p{color:#626173;font-size:13px;margin:14px 0 4px}
@@ -23,18 +28,21 @@
   <option value="370">Мобильный · 370 px</option>
 </select>
 <div id="mobile" hidden><label>Высота экрана, px <input type="number" id="height" min="320" max="2000" value="812" required></label></div>
-<div id="fallback" hidden style="margin-bottom:10px"><label><input id="pixels" type="checkbox" checked> Сохранять видимые виджеты и недоступные картинки как PNG</label></div>
+<div style="margin-bottom:8px"><label><input id="iframes" type="checkbox" checked> Вставлять скриншоты iframe</label></div>
+<div id="fallback" style="margin-bottom:10px"><label><input id="pixels" type="checkbox"> Сохранять видео и недоступные картинки как PNG</label></div>
 <select id="mode" aria-label="Область захвата">
   <option value="full">Вся страница</option>
   <option value="viewport">Видимая область</option>
 </select>
+<div id="background-row" style="margin-top:10px"><label><input id="background" type="checkbox"> Прокручивать в фоновой вкладке</label>
+<div style="color:#626173;font-size:12px;padding-left:23px">Сайт откроется заново. Изменения на текущей странице могут не попасть в копию.</div></div>
 <button id="capture">Захватить страницу</button>
 <p id="status" role="status">Оставьте это окно открытым до завершения захвата.</p>
 <section hidden>
-  <button id="copy">Скопировать JSON</button>
+  <button id="copy" aria-live="polite">Скопировать JSON</button>
   <button id="save">Скачать JSON</button>
-  <p>В плагине Figma откройте «Вставить JSON» и вставьте скопированный текст.</p>
+  <p>Для больших страниц скачайте JSON и выберите файл в плагине Figma на вкладке «Вставить JSON».</p>
 </section>
-<p>Для адаптивов временно включается отладка вкладки. Закройте DevTools перед захватом. Обработка локальная. JSON может содержать личные данные со страницы.</p>
+<p>Для адаптивов и снимков временно включается отладка вкладки. Закройте DevTools перед захватом. Обработка локальная. JSON может содержать личные данные со страницы.</p>
 <script type="module" src="./popup.ts"></script>
 </html>

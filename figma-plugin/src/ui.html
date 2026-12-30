@@ -80,7 +80,7 @@
 
   <div class="tabs">
     <button class="tab active" data-tab="paste">Вставить JSON</button>
-    <button class="tab" data-tab="relay">Из Relay</button>
+    <button class="tab" data-tab="relay">Как импортировать?</button>
   </div>
 
   <label for="destination">Размещение на текущей странице</label>
@@ -89,11 +89,13 @@
   </select>
   <div style="display:grid;gap:8px;margin-bottom:12px">
     <label><input id="clean" type="checkbox" checked> Очистить и переименовать слои</label>
+    <label id="gradient-option" hidden><input id="gradient-png" type="checkbox"> Градиенты как PNG <span id="gradient-count"></span></label>
     <label><input id="system" type="checkbox" checked> Создать дизайн-систему</label>
     <label style="padding-left:20px"><input id="linkText" type="checkbox"> Привязать текст к локальным стилям Figma</label>
   </div>
   <div class="panel active" id="panel-paste">
-    <textarea id="json-input" placeholder='Вставьте UIDocument JSON сюда...&#10;&#10;{"version":"1.0","root":{...},"assets":{},"fonts":[]}'></textarea>
+    <input id="json-file" type="file" accept=".json,application/json" aria-label="Открыть файл JSON" style="margin-bottom:8px;width:100%">
+    <textarea spellcheck="false" id="json-input" placeholder='Вставьте UIDocument JSON сюда...&#10;&#10;{"version":"1.0","root":{...},"assets":{},"fonts":[]}'></textarea>
     <section id="fonts" hidden>
       <header><strong id="font-summary" aria-live="polite"></strong><button id="retry">Проверить снова</button></header>
       <div id="font-list"></div>
@@ -103,9 +105,10 @@
   </div>
 
   <div class="panel" id="panel-relay">
-    <input type="text" id="session-input" placeholder="Session ID (например, abc123)" />
-    <button id="btn-fetch-relay">Загрузить из Relay</button>
-    <div class="hint">Вставьте sessionId, полученный из браузерного расширения</div>
+    <h2>Импорт из Chrome</h2>
+    <p>Откройте сайт в Chrome и запустите расширение HTML2Figma. Для встроенных демо оставьте включённой опцию «Вставлять скриншоты iframe».</p>
+    <p style="margin-top:10px">Нажмите «Захватить страницу», затем «Скопировать JSON». Вернитесь на вкладку «Вставить JSON» и вставьте данные. Для больших страниц можно открыть скачанный JSON-файл.</p>
+    <p style="margin-top:10px">Проверьте шрифты и нажмите «Рендерить». Ссылка на сайт или макет Figma не требуется.</p>
   </div>
 
   <div class="status" id="status"></div>
@@ -136,24 +139,96 @@
     const render = $('#btn-render-json');
     const list = $('#font-list');
     const retry = $('#retry');
-    let request = 0;
+    let request = 0, inputId = 0;
+    const fileInput = $('#json-file');
+    const placeholder = jsonInput.placeholder;
+    let loaded = false;
+    function loadJSON(text, label) {
+      fileInput.value = '';
+      loaded = text.length > 100000;
+      jsonInput.value = loaded ? '' : text;
+      jsonInput.placeholder = loaded ? label + ' · ' + (text.length/1e6).toFixed(1) + ' млн символов. Вставьте другой JSON для замены.' : placeholder;
+      check(true,text);
+    }
+    jsonInput.onpaste = event => {
+      const text = event.clipboardData?.getData('text/plain');
+      if (!text || text.length <= 100000) return;
+      event.preventDefault();
+      loadJSON(text,'JSON из буфера');
+    };
+    fileInput.onchange = async () => {
+      const file = fileInput.files[0];
+      if (!file) return;
+      clearTimeout(timer);
+      const token = ++request;
+      render.disabled = retry.disabled = true;
+      $('#fonts').hidden = true;
+      showStatus('Читаю файл…');
+      try {
+        const text = await file.text();
+        if (token === request) loadJSON(text,file.name);
+      } catch {
+        if (token === request) { fileInput.value=''; showStatus('Не удалось прочитать файл','error'); }
+      }
+    };
     let timer;
     let choices = Object.create(null);
 
-    function check(reset = false) {
+    function check(reset = false, text) {
       clearTimeout(timer);
       const current = ++request;
-      if (reset) choices = Object.create(null);
+      if (reset) { choices = Object.create(null); inputId++; }
       render.disabled = true;
       statusEl.className = 'status';
       list.replaceChildren();
-      $('#fonts').hidden = !jsonInput.value.trim();
+      $('#fonts').hidden = !loaded && !jsonInput.value.trim();
       if ($('#fonts').hidden) return;
       $('#font-summary').textContent = 'Проверяю шрифты…';
       retry.disabled = true;
-      timer = setTimeout(() => {
-        parent.postMessage({pluginMessage:{type:'CHECK_FONTS', request:current, doc:jsonInput.value, choices}}, '*');
+      timer = setTimeout(async () => {
+        const chunkSize = 512 * 1024;
+        const chunked = text && text.length > chunkSize;
+        if (chunked) {
+          for (let offset=0;offset<text.length;offset+=chunkSize) {
+            if (request!==current) return;
+            const chunk=text.slice(offset,offset+chunkSize);
+            parent.postMessage({pluginMessage:{type:'JSON_PART',inputId,offset,chunk}},'*');
+            $('#font-summary').textContent='Передаю JSON · '+Math.round((offset+chunk.length)*100/text.length)+'%';
+            await new Promise(done=>setTimeout(done,0));
+          }
+          if (request!==current) return;
+          $('#font-summary').textContent='Проверяю шрифты…';
+        }
+        parent.postMessage({pluginMessage:{type:'CHECK_FONTS', request:current, inputId, doc:chunked?undefined:text, length:chunked?text.length:undefined, choices}}, '*');
       }, reset ? 300 : 0);
+    }
+
+    let gradients=[];
+    function gradientPNG({width,height,fill}) {
+      const canvas=document.createElement('canvas');
+      const scale=Math.min(1,1536/Math.max(width,height));
+      canvas.width=Math.max(1,Math.round(width*scale));
+      canvas.height=Math.max(1,Math.round(height*scale));
+      const ctx=canvas.getContext('2d');
+      ctx.scale(canvas.width/width,canvas.height/height);
+      let gradient;
+      if (fill.type==='GRADIENT_LINEAR') {
+        const angle=(fill.angle??180)*Math.PI/180;
+        const x=Math.sin(angle),y=-Math.cos(angle);
+        const length=Math.abs(x*width)+Math.abs(y*height);
+        gradient=ctx.createLinearGradient((width-length*x)/2,(height-length*y)/2,(width+length*x)/2,(height+length*y)/2);
+      } else {
+        ctx.translate(fill.cx*width,fill.cy*height);
+        ctx.scale(fill.rx*width,fill.ry*height);
+        gradient=ctx.createRadialGradient(0,0,0,0,0,1);
+      }
+      for (const {position,color:c} of fill.stops) {
+        gradient.addColorStop(position,'rgba('+[c.r*255,c.g*255,c.b*255,c.a].join(',')+')');
+      }
+      ctx.fillStyle=gradient;
+      if (fill.type==='GRADIENT_LINEAR') ctx.fillRect(0,0,width,height);
+      else ctx.fillRect(-fill.cx/fill.rx,-fill.cy/fill.ry,1/fill.rx,1/fill.ry);
+      return canvas.toDataURL('image/png');
     }
 
     function showFonts(msg) {
@@ -164,6 +239,9 @@
         showStatus(msg.error,'error');
         return;
       }
+      gradients=msg.gradients||[];
+      $('#gradient-option').hidden=!gradients.length;
+      $('#gradient-count').textContent='('+gradients.length+')';
       const groups = new Map();
       for (const row of msg.rows) {
         if (!groups.has(row.id)) groups.set(row.id,[]);
@@ -207,24 +285,33 @@
       render.disabled = !!msg.blocked.length;
     }
 
-    jsonInput.oninput = () => check(true);
+    jsonInput.oninput = () => {
+      loaded = false;
+      jsonInput.placeholder = placeholder;
+      fileInput.value = '';
+      check(true,jsonInput.value);
+    };
     retry.onclick = () => check();
-    render.onclick = () => {
+    render.onclick = async () => {
       if (render.disabled) return;
-      render.disabled = retry.disabled = jsonInput.disabled = true;
-      $('#btn-fetch-relay').disabled = true;
+      render.disabled = retry.disabled = fileInput.disabled = jsonInput.disabled = true;
       list.querySelectorAll('select').forEach(s=>s.disabled=true);
       showStatus('Проверяю шрифты и создаю макет…');
-      parent.postMessage({pluginMessage:{type:'RENDER_JSON',...options(),choices,doc:jsonInput.value}}, '*');
+      const gradientImages={};
+      if ($('#gradient-png').checked) {
+        let bytes=0;
+        for (const layer of gradients) {
+          try {
+            const png=gradientPNG(layer);
+            if (bytes+png.length>12*1024*1024) break;
+            gradientImages[layer.key]=png;
+            bytes+=png.length;
+          } catch { /* Invalid stops use the native fill. */ }
+          await new Promise(done=>setTimeout(done,0));
+        }
+      }
+      parent.postMessage({pluginMessage:{type:'RENDER_JSON',...options(),choices,inputId,gradientImages}}, '*');
     };
-
-    $('#btn-fetch-relay').addEventListener('click', () => {
-      const sessionId = $('#session-input').value.trim();
-      if (!sessionId) { showStatus('Введите Session ID', 'error'); return; }
-      showStatus('Загружаю из relay…', 'info');
-      $('#btn-fetch-relay').disabled = true;
-      parent.postMessage({ pluginMessage: { type: 'FETCH_FROM_RELAY', sessionId } }, '*');
-    });
 
     window.onmessage = (event) => {
       const msg = event.data.pluginMessage;
@@ -241,21 +328,13 @@
       }
 
       if (msg.type === 'FONT_CHECK') showFonts(msg);
-      if (msg.type === 'RELAY_OK') {
-        $('#btn-fetch-relay').disabled = false;
-        jsonInput.value = JSON.stringify(msg.doc);
-        tabs[0].click();
-        check(true);
-      }
-
       if (msg.type === 'ERROR') {
         showStatus('❌ ' + msg.message, 'error');
         if (jsonInput.disabled) {
-          jsonInput.disabled = retry.disabled = false;
+          fileInput.disabled = jsonInput.disabled = retry.disabled = false;
           list.querySelectorAll('select').forEach(s=>s.disabled=false);
           render.disabled = false;
         }
-        $('#btn-fetch-relay').disabled = false;
       }
     };
     parent.postMessage({pluginMessage:{type:'GET_TARGETS'}}, '*');

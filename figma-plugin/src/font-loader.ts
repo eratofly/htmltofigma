@@ -22,7 +22,7 @@ const weights:Record<string,number> = {
 
 function describe(font:FontName) {
   const family=font.family.replace(/[ _-]+(italic|oblique)$/i,'');
-  const match=family.match(suffix);
+  const match=family.match(suffix) || family.match(/(Thin|ExtraLight|UltraLight|Light|Regular|Book|Medium|SemiBold|DemiBold|ExtraBold|UltraBold|Bold|Black|Heavy)$/);
   const base=match ? family.slice(0,match.index) : family;
   const style=normalize(font.style).replace(/italic|oblique/g,'');
   const familyWeight=match && weights[normalize(match[1])];
@@ -61,6 +61,8 @@ function usedFonts(doc:UIDocument) {
     node.children.forEach(visit);
   }
   visit(doc.root);
+  // Cached documents are checked again at render time. Keep indices and faces in sync.
+  doc.fonts=fonts;
   return fonts;
 }
 

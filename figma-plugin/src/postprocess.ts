@@ -1,9 +1,11 @@
+import { mapFills } from './renderer';
 import type { UIDocument, UINode } from './types';
 
 // One catalog for the complete batch. Reuse matching local styles on repeat imports.
 export async function designSystem(documents: UIDocument[], roots: FrameNode[], pending: FrameNode[], created:BaseStyle[], linkText:boolean) {
   const prefix = 'HTML2Figma/' + documents[0].url.replace(/^https?:\/\//,'').split('/')[0] + '/';
   const paints = new Map<string,PaintStyle>();
+  const gradients = new Map<string,PaintStyle>();
   const types = new Map<string,TextStyle>();
   const effects = new Map<string,EffectStyle>();
   const spacing = new Map<number,number>(), radii = new Map<number,number>();
@@ -11,12 +13,15 @@ export async function designSystem(documents: UIDocument[], roots: FrameNode[], 
     if (value>0) map.set(value,(map.get(value)||0)+1);
   };
   function scan(n:UINode) {
+    for (const fill of n.fills) {
+      if (fill.type==='GRADIENT_LINEAR' || fill.type==='GRADIENT_RADIAL')
+        gradientStyle(mapFills([fill],n.width,n.height)[0] as GradientPaint);
+    }
     for (const value of Object.values(n.padding || {})) count(spacing,value);
     count(spacing,n.itemSpacing);
     for (const r of new Set(n.cornerRadius)) count(radii,r);
     n.children.forEach(scan);
   }
-  documents.forEach(d=>scan(d.root));
   const [localPaint,localText,localEffect] = await Promise.all([
     figma.getLocalPaintStylesAsync(),figma.getLocalTextStylesAsync(),figma.getLocalEffectStylesAsync()
   ]);
@@ -35,6 +40,25 @@ export async function designSystem(documents: UIDocument[], roots: FrameNode[], 
         style.name=prefix+'Colors/'+id; style.paints=[p];
       }
       paints.set(id,style);
+    }
+    return style;
+  }
+  function gradientKey(p:GradientPaint) {
+    return JSON.stringify([p.type,p.gradientTransform,p.gradientStops.map(s=>[s.position,s.color.r,s.color.g,s.color.b,s.color.a])],
+      (_,value)=>typeof value==='number'?Math.round(value*10000)/10000:value);
+  }
+  function gradientStyle(p:GradientPaint) {
+    const key=gradientKey(p);
+    let style=gradients.get(key);
+    if (!style) {
+      style=localPaint.find(s=>s.name.startsWith(prefix+'Gradients/') && s.paints.length===1 &&
+        s.paints[0].type===p.type && gradientKey(s.paints[0] as GradientPaint)===key);
+      if (!style) {
+        style=figma.createPaintStyle(); created.push(style);
+        style.name=prefix+'Gradients/'+(p.type==='GRADIENT_LINEAR'?'Linear':'Radial')+' '+(localPaint.length+gradients.size+1);
+        style.paints=[p];
+      }
+      gradients.set(key,style);
     }
     return style;
   }
@@ -78,6 +102,7 @@ export async function designSystem(documents: UIDocument[], roots: FrameNode[], 
     }
     if ('children' in n) for (const child of n.children) await visit(child);
   }
+  documents.forEach(d=>scan(d.root));
   for (const root of roots) for (const child of root.children) await visit(child);
 
   const board=figma.createFrame();
@@ -117,6 +142,18 @@ export async function designSystem(documents: UIDocument[], roots: FrameNode[], 
       if (++i%6===0) y+=108;
     }
     if (i%6) y+=108;
+  }
+  if (gradients.size) {
+    heading('Gradients · '+gradients.size);
+    i=0;
+    for (const style of gradients.values()) {
+      const x=40+(i%3)*288;
+      const rect=sample(x,266,72);
+      await rect.setFillStyleIdAsync(style.id);
+      label(style.name.split('/').pop()!,x,y+80);
+      if (++i%3===0) y+=118;
+    }
+    if (i%3) y+=118;
   }
   if (types.size) {
     heading('Typography · '+types.size);
@@ -162,5 +199,5 @@ export async function designSystem(documents: UIDocument[], roots: FrameNode[], 
     }
   }
   board.resize(Math.max(930,...board.children.map(n=>n.x+n.width+40)),y+32);
-  return paints.size+types.size+effects.size;
+  return paints.size+gradients.size+types.size+effects.size;
 }

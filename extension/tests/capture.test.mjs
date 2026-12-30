@@ -242,10 +242,12 @@ test('overlapping fixed widgets follow the browser paint order',async()=>{
   const {doc}=await run(false)
   assert.equal(doc.root.children.at(-1).name,'cookies')
 })
-test('only visible widget areas become PNG candidates and only when enabled',async()=>{
+test('widget crops follow the requested area and require pixels mode',async()=>{
   const run=page('<iframe style="position:fixed"></iframe><iframe data-y="1550"></iframe>')
   const enabled=await run(true,undefined,true)
-  assert.equal(enabled.crops.length,1)
+  assert.equal(enabled.crops.length,2)
+  assert.ok(enabled.crops.some(c=>c.y===1650))
+  assert.equal((await run(false,undefined,true)).crops.length,1)
   assert.equal(enabled.crops[0].width,200)
   assert.equal((await run(true)).crops.length,0)
 })
@@ -313,4 +315,270 @@ test('image inserted on scroll is decoded in the final pass',async()=>{
   const {doc,skipped}=await run(true)
   assert.equal(doc.stats.imageCount,1)
   assert.equal(skipped,0)
+})
+
+test('linear gradient on a banner preserves direction and interpolated stops',async()=>{
+  const run=page('<div></div>',w=>{
+    const css=w.getComputedStyle
+    w.getComputedStyle=el=>{
+      const style=css(el)
+      if(el.tagName==='DIV') Object.defineProperty(style,'backgroundImage',{value:'linear-gradient(90deg, rgb(255, 0, 0), rgb(0, 0, 0), rgb(255, 0, 255))'})
+      return style
+    }
+  })
+  const {doc}=await run(false)
+  const fill=doc.root.children[0].children[0].fills[0]
+  assert.equal(fill.angle,90)
+  assert.equal(fill.stops[1].position,0.5)
+})
+
+test('lazy background uses the resolved Bitrix upload path',async()=>{
+  let src
+  const run=page('<div data-bg="/upload/iblock/abc/banner.jpg"></div>',w=>{
+    w.Image=class {
+      naturalWidth=20
+      naturalHeight=20
+      async decode(){src=this.src}
+    }
+    w.HTMLCanvasElement.prototype.getContext=()=>({scale(){},drawImage(){}})
+    w.HTMLCanvasElement.prototype.toDataURL=()=>'data:image/png;base64,AAAA'
+  })
+  const {doc}=await run(false)
+  assert.equal(src,'https://demo.test/upload/iblock/abc/banner.jpg')
+  assert.equal(doc.stats.imageCount,1)
+})
+
+test('flex arrow sits after measured label, gap and margin, not at right edge',async()=>{
+  const run=page('<button style="display:flex;justify-content:center;column-gap:8px;font-size:16px">Buy</button>',w=>{
+    const css=w.getComputedStyle
+    w.CSS={supports:()=>false}
+    w.getComputedStyle=(el,pseudo)=>{
+      if (!pseudo) return css(el)
+      if (el.tagName!=='BUTTON'||pseudo!=='::after') return {content:'none'}
+      const style=css(el)
+      Object.assign(style,{content:'""',width:'16px',height:'16px',backgroundColor:'rgb(0, 0, 0)',marginLeft:'4px'})
+      return style
+    }
+  })
+  const {doc}=await run(false)
+  const button=doc.root.children[0].children[0]
+  const icon=button.children.find(n=>n.name==='Icon ::after')
+  assert.equal(icon.x,10+70+8+4)
+})
+
+test('newsletter has a placeholder and submit caption but excludes typed data',async()=>{
+  const run=page(`<input type=email placeholder="Email" style="border:1px solid rgb(0,0,0);padding-left:12px;font-size:16px">
+    <input type=submit value="Subscribe" style="font-size:16px">
+    <input type=email value="private@example.org" placeholder="secret" style="font-size:16px">`)
+  const {doc}=await run(false)
+  const [email,submit,filled]=doc.root.children[0].children
+  assert.equal(email.children[0].characters,'Email')
+  assert.equal(email.children[0].x,13)
+  assert.equal(submit.children[0].characters,'Subscribe')
+  assert.equal(submit.children[0].textStyle.textAlignHorizontal,'CENTER')
+  assert.equal(filled.children.length,0)
+  assert.doesNotMatch(JSON.stringify(doc),/private@example|secret/)
+})
+
+test('continuation after an inline link keeps separate browser origins',async()=>{
+  const run=page('<p style="font-size:14px;line-height:20px"><a>Privacy</a>All emails include an unsubscribe link</p>',w=>{
+    const rect=i=>new w.DOMRect(i?30:140,60+i*20,80,20)
+    w.Range.prototype.getClientRects=function(){return this.startContainer.data.startsWith('All')?[rect(0),rect(1)]:[rect(0)]}
+    w.Range.prototype.getBoundingClientRect=function(){
+      return this.endOffset-this.startOffset===1?rect(this.startOffset>=22?1:0):new w.DOMRect(30,60,190,40)
+    }
+  })
+  const {doc}=await run(false)
+  const [,first,next]=doc.root.children[0].children[0].children
+  assert.equal(first.characters,'All emails include an')
+  assert.equal(first.x,120)
+  assert.equal(next.characters,'unsubscribe link')
+  assert.equal(next.x,10)
+  assert.equal(next.y-first.y,20)
+})
+
+test('button captures joined font weights and a generated arrow',async()=>{
+  const run=page('<button style="font-family:EuclidCircularBSemiBold;font-size:16px;display:flex;column-gap:8px">Create a course</button>',w=>{
+    const css=w.getComputedStyle
+    w.CSS={supports:()=>false}
+    w.getComputedStyle=(el,pseudo)=>{
+      if (!pseudo) return css(el)
+      if (el.tagName!=='BUTTON'||pseudo!=='::after') return {content:'none'}
+      const style=css(el)
+      Object.assign(style,{content:'"→"',width:'16px',height:'16px'})
+      return style
+    }
+  })
+  const {doc}=await run(false)
+  const [label,arrow]=doc.root.children[0].children[0].children
+  assert.equal(label.textStyle.fontWeight,600)
+  assert.equal(label.textStyle.fontFamily,'EuclidCircularB')
+  assert.equal(arrow.children[0].characters,'→')
+  assert.equal(arrow.x,88)
+})
+
+function mockPseudo(w,styles) {
+  const computed=w.getComputedStyle
+  w.CSS={supports:()=>false}
+  w.getComputedStyle=(el,selector)=>{
+    if (!selector) return computed(el)
+    const style=styles[el.localName+selector]
+    if (!style) return {content:'none'}
+    return Object.assign(computed(el),style)
+  }
+  w.HTMLCanvasElement.prototype.getContext=()=>({measureText:s=>({width:s.length*8}),drawImage(){},scale(){}})
+  w.HTMLCanvasElement.prototype.toDataURL=()=>'data:image/png;base64,AAAA'
+}
+
+test('block ::before logo is above the heading and retains its own artwork',async()=>{
+  const run=page('<h1 style="padding-top:6px;font-size:30px">Turn slides into courses</h1>',w=>{
+    mockPseudo(w,{'h1::before':{display:'block',content:'url("https://demo.test/logo.svg") / "iSpring Suite AI"',width:'140px',height:'18px',marginTop:'3px'}})
+    w.HTMLImageElement.prototype.decode=async function(){
+      assert.equal(this.src,'https://demo.test/logo.svg')
+      Object.defineProperties(this,{naturalWidth:{value:140},naturalHeight:{value:18}})
+    }
+  })
+  const {doc}=await run(false)
+  const [logo,label]=doc.root.children[0].children[0].children
+  assert.deepEqual([logo.name,logo.y,logo.width,logo.height],['Icon ::before',9,140,18])
+  assert.equal(logo.fills[0].type,'IMAGE')
+  assert.equal(label.characters,'Turn slides into courses')
+})
+
+test('generated content remains editable and CSS escapes are decoded',async()=>{
+  const run=page('<div data-brand="iSpring Suite" style="font-size:16px"></div>',w=>{
+    mockPseudo(w,{'div::before':{content:'attr(data-brand) " AI"',display:'block',lineHeight:'20px'},
+      'div::after':{content:'"\\2192 " / "Go"',display:'inline'}})
+  })
+  const {doc}=await run(false)
+  const [before,after]=doc.root.children[0].children[0].children
+  assert.equal(before.children[0].characters,'iSpring Suite AI')
+  assert.equal(after.children[0].characters,'→')
+})
+
+test('ordered list marker respects start and an explicit value',async()=>{
+  const run=page('<ol start="4"><li style="font-size:14px">A</li><li value="9" style="font-size:14px">B</li></ol>',w=>{
+    mockPseudo(w,{'li::marker':{content:'normal'}})
+  })
+  const {doc}=await run(false)
+  const [first,second]=doc.root.children[0].children[0].children
+  assert.equal(first.children[0].children[0].characters,'4.')
+  assert.equal(second.children[0].children[0].characters,'9.')
+})
+
+test('::first-letter and ::first-line avoid duplicating the first character',async()=>{
+  const run=page('<p style="font-size:16px">Hello</p>',w=>{
+    mockPseudo(w,{'p::first-line':{fontWeight:'700'},'p::first-letter':{fontSize:'32px'}})
+  })
+  const {doc}=await run(false)
+  const [initial,rest]=doc.root.children[0].children[0].children
+  assert.equal(initial.characters,'H')
+  assert.equal(initial.textStyle.fontSize,32)
+  assert.equal(rest.characters,'ello')
+  assert.equal(rest.textStyle.fontWeight,700)
+})
+
+test('zero-height logo anchor keeps its visible absolute ::before',async()=>{
+  const run=page('<div></div>',w=>{
+    w.document.querySelector('div').getBoundingClientRect=()=>new w.DOMRect(30,60,200,0)
+    mockPseudo(w,{'div::before':{content:'"iSpring Suite AI"',position:'absolute',top:'-20px',left:'4px',fontSize:'16px',width:'130px',height:'18px'}})
+  })
+  const {doc}=await run(false)
+  const logo=doc.root.children[0].children[0]
+  assert.equal(logo.children[0].characters,'iSpring Suite AI')
+  assert.deepEqual([logo.x,logo.y],[34,140])
+})
+
+function backgroundPage(value,setup){
+  return page('<div style="background-color:rgb(255,255,255)">Heading</div>',w=>{
+    const css=w.getComputedStyle
+    w.getComputedStyle=el=>{
+      const style=css(el)
+      if(el.tagName==='DIV') Object.defineProperty(style,'backgroundImage',{value})
+      return style
+    }
+    setup?.(w)
+  })
+}
+
+test('multiple gradients preserve CSS foreground, alpha, center and hard stops',async()=>{
+  const {doc}=await backgroundPage('linear-gradient(to right, #fff 0px 50px, rgba(0, 0, 0, 0.4) 100%), radial-gradient(circle 40px at 25% 50%, #f00, transparent)')(false)
+  const [solid,radial,linear]=doc.root.children[0].children[0].fills
+  assert.equal(solid.type,'SOLID')
+  assert.deepEqual([radial.type,radial.cx,radial.cy,radial.rx,radial.ry],['GRADIENT_RADIAL',0.25,0.5,0.2,0.5])
+  assert.equal(radial.stops[1].color.a,0)
+  assert.equal(linear.type,'GRADIENT_LINEAR')
+  assert.equal(linear.angle,90)
+  assert.equal(linear.stops[1].position,0.25)
+  assert.equal(linear.stops[2].color.a,0.4)
+})
+
+test('gradient stays above a loaded image even if a different URL fails',async()=>{
+  const {doc,skipped}=await backgroundPage('url("https://demo.test/bad"), linear-gradient(45deg, rgb(255,0,0), transparent), url("https://demo.test/a,b")',w=>{
+    w.Image=class {
+      get naturalWidth(){return this.src.endsWith('bad')?0:10}
+      naturalHeight=10
+      async decode(){if(!this.naturalWidth)throw Error('bad')}
+    }
+    w.HTMLCanvasElement.prototype.getContext=()=>({drawImage(){},scale(){}})
+    w.HTMLCanvasElement.prototype.toDataURL=()=>'data:image/png;base64,AAAA'
+  })(false)
+  const fills=doc.root.children[0].children[0].fills
+  assert.deepEqual(Array.from(fills,f=>f.type),['SOLID','IMAGE','GRADIENT_LINEAR'])
+  assert.ok(doc.assets[fills[1].imageRef])
+  assert.equal(skipped,1)
+})
+
+test('conic and repeating backgrounds render separately from the DOM children',async()=>{
+  const svg=[]
+  const {doc}=await backgroundPage('conic-gradient(red, blue), repeating-linear-gradient(red 0px, blue 5px)',w=>{
+    w.HTMLImageElement.prototype.decode=async function(){
+      svg.push(decodeURIComponent(this.src))
+      Object.defineProperties(this,{naturalWidth:{value:200},naturalHeight:{value:80}})
+    }
+    w.HTMLCanvasElement.prototype.getContext=()=>({drawImage(){}})
+    w.HTMLCanvasElement.prototype.toDataURL=()=>'data:image/png;base64,AAAA'
+  })(false)
+  assert.equal(svg.length,2)
+  assert.match(svg[0],/repeating-linear-gradient/)
+  assert.match(svg[1],/conic-gradient/)
+  assert.doesNotMatch(svg.join(''),/Heading/)
+  assert.equal(doc.stats.imageCount,2)
+})
+
+test('iframe-only screenshots include large demos without including video',async()=>{
+  const run=page('<iframe></iframe><video></video>',w=>{
+    Object.defineProperty(w.document.documentElement,'scrollHeight',{value:4000})
+    w.document.querySelector('iframe').getBoundingClientRect=()=>new w.DOMRect(0,200-w.scrollY,1000,2500)
+  })
+  const {crops,iframeCount}=await run(true,undefined,false,true)
+  assert.equal(iframeCount,1)
+  assert.equal(crops.length,1)
+  assert.deepEqual([crops[0].width,crops[0].height],[1000,2500])
+  assert.equal((await run(true,undefined,true,false)).iframeCount,0)
+})
+
+test('partially visible iframe captures only visible pixels and moves the image layer',async()=>{
+  const run=page('<iframe></iframe>',w=>{
+    w.document.querySelector('iframe').getBoundingClientRect=()=>new w.DOMRect(-10,-50,300,120)
+  })
+  const {doc,crops}=await run(false,undefined,false,true)
+  const frame=doc.root.children[0].children[0]
+  assert.deepEqual([frame.x,frame.y,frame.width,frame.height],[0,100,290,70])
+  assert.deepEqual([crops[0].x,crops[0].y,crops[0].width,crops[0].height],[0,100,290,70])
+})
+
+test('a gradient ::before behind opaque cards retains the blur that extends past them',async()=>{
+  const run=page('<div class="need__items-wrapper" style="position:relative"><article style="background:white"></article></div>',w=>{
+    mockPseudo(w,{'div::before':{content:'""',position:'absolute',top:'0px',left:'0px',width:'100%',height:'100%',
+      backgroundImage:'linear-gradient(268.53deg, rgb(209, 214, 246) 1.54%, rgb(255, 240, 246) 98.46%)',
+      filter:'blur(24px)',zIndex:'-1'}})
+  })
+  const {doc}=await run(false)
+  const [gradient,card]=doc.root.children[0].children[0].children
+  assert.equal(card.meta.tagName,'article')
+  assert.equal(gradient.fills[0].type,'GRADIENT_LINEAR')
+  assert.equal(gradient.effects[0].type,'LAYER_BLUR')
+  assert.equal(gradient.effects[0].radius,48)
+  assert.equal(gradient.clipsContent,false)
 })

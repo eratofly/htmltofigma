@@ -2,7 +2,7 @@ import { checkFonts } from './font-loader';
 import { renderDocument } from './renderer';
 import { organize } from './organize';
 import { designSystem } from './postprocess';
-import type { UIDocument } from './types';
+import type { UIDocument, UIFill } from './types';
 
 figma.showUI(__html__, { width: 460, height: 690, themeColors: true });
 
@@ -20,6 +20,42 @@ function parseDocuments(value:unknown) {
   return docs;
 }
 
+// Only the latest input may be rendered. Older font checks can finish out of order.
+let cached: {id:number, docs:UIDocument[]} | undefined;
+let transfer: {id:number,length:number,parts:string[]} | undefined;
+function documentsFor(msg:any) {
+  if (msg.length!==undefined) {
+    const data=transfer;
+    transfer=undefined;
+    if (!data || data.id!==msg.inputId || data.length!==msg.length) throw Error('JSON передан не полностью. Загрузите файл заново.');
+    msg.doc=data.parts.join('');
+  }
+  if (msg.doc !== undefined) {
+    transfer=undefined;
+    cached=undefined;
+    const docs=parseDocuments(msg.doc);
+    if (typeof msg.inputId==='number') cached={id:msg.inputId,docs};
+    return docs;
+  }
+  if (!cached || cached.id!==msg.inputId) throw Error('Загрузите JSON заново.');
+  return cached.docs;
+}
+
+function gradientLayers(docs:UIDocument[]) {
+  const layers:{key:string,width:number,height:number,fill:UIFill}[]=[];
+  docs.forEach((doc,index)=>{
+    function visit(node:UIDocument['root']) {
+      node.fills?.forEach((fill,i)=>{
+        if (fill.type==='GRADIENT_LINEAR' || fill.type==='GRADIENT_RADIAL')
+          layers.push({key:index+'/'+node.id+'/'+i,width:node.width,height:node.height,fill});
+      });
+      node.children.forEach(visit);
+    }
+    visit(doc.root);
+  });
+  return layers;
+}
+
 let busy = false;
 figma.ui.onmessage = async (msg: any) => {
   if (msg.type === 'GET_TARGETS') {
@@ -29,10 +65,22 @@ figma.ui.onmessage = async (msg: any) => {
     figma.ui.postMessage({type:'TARGETS',items});
     return;
   }
+  if (msg.type==='JSON_PART') {
+    if (msg.offset===0) {
+      cached=undefined;
+      transfer={id:msg.inputId,length:0,parts:[]};
+    }
+    if (transfer && transfer.id===msg.inputId && transfer.length===msg.offset) {
+      transfer.parts.push(msg.chunk);
+      transfer.length+=msg.chunk.length;
+    }
+    return;
+  }
   if (msg.type === 'CHECK_FONTS') {
     try {
-      const {rows,blocked,families}=await checkFonts(parseDocuments(msg.doc),msg.choices);
-      figma.ui.postMessage({type:'FONT_CHECK',request:msg.request,rows,blocked,families});
+      const docs=documentsFor(msg);
+      const {rows,blocked,families}=await checkFonts(docs,msg.choices);
+      figma.ui.postMessage({type:'FONT_CHECK',request:msg.request,rows,blocked,families,gradients:gradientLayers(docs)});
     } catch (error) {
       figma.ui.postMessage({type:'FONT_CHECK',request:msg.request,error:error instanceof Error ? error.message : String(error)});
     }
@@ -46,7 +94,7 @@ figma.ui.onmessage = async (msg: any) => {
     try {
       const previous = msg.replaceId ? imports().find(node => node.id === msg.replaceId) : undefined;
       if (msg.replaceId && !previous) throw Error('Фрейм недоступен. Откройте плагин заново.');
-      const docs=parseDocuments(msg.doc);
+      const docs=documentsFor(msg);
       const {reports,blocked}=await checkFonts(docs,msg.choices,msg.allowFallback===true);
       if (blocked.length) throw Error('В Figma недоступны шрифты: '+blocked.join(', ')+'. Выберите замену или повторите проверку.');
       let removed = 0, count = 0;
@@ -54,7 +102,7 @@ figma.ui.onmessage = async (msg: any) => {
       for (const [index,doc] of docs.entries()) {
         figma.ui.postMessage({type:'STATUS',message:`Создаю экран ${index+1} из ${docs.length} · ${doc.viewportWidth} px…`});
         if (msg.clean) removed += organize(doc.root);
-        const result = await renderDocument(doc,reports[index],index===0 ? previous : undefined);
+        const result = await renderDocument(doc,reports[index],index===0 ? previous : undefined,msg.gradientImages,index);
         pending.push(result.rootFrame);
         count += result.nodeCount;
         for (const f of result.fontReport.missing) replacements.add(f.family+' '+f.style+' → '+f.fallback);
@@ -80,18 +128,6 @@ figma.ui.onmessage = async (msg: any) => {
       for (const style of created) style.remove();
       figma.ui.postMessage({ type: 'ERROR', message: err.message || String(err) });
       figma.notify(`❌ ${err.message || 'Ошибка'}`, { timeout: 4000 });
-    }
-  }
-
-  if (msg.type === 'FETCH_FROM_RELAY') {
-    try {
-      const url = `https://your-relay.example.com/download/${msg.sessionId}`;
-      const res = await fetch(url);
-      if (!res.ok) throw new Error(`Relay вернул ${res.status}`);
-      const doc = await res.json();
-      figma.ui.postMessage({ type: 'RELAY_OK', doc });
-    } catch (err: any) {
-      figma.ui.postMessage({ type: 'ERROR', message: `Relay: ${err.message}` });
     }
   }
 

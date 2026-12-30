@@ -43,8 +43,8 @@ function plugin(faces, unavailable=false){
     },
     async loadFontAsync(font){ if(unavailable && font.family==='Onest') throw Error('missing') }
   }
-  runInNewContext(code,{figma,__html__:'',URL,console})
-  return {paints,types,effects,messages,closed,texts,vectors,page:figma.currentPage,
+  runInNewContext(code,{figma,__html__:'',URL,console,setTimeout})
+  return {send:figma.ui.onmessage,paints,types,effects,messages,closed,texts,vectors,page:figma.currentPage,
     check:async(doc,choices={})=>{
       await figma.ui.onmessage({type:'CHECK_FONTS',request:42,doc:JSON.stringify(doc),choices})
       return messages.at(-1)
@@ -273,4 +273,62 @@ test('preflight retry recognizes newly available fonts and ignores prior replace
   const result=await api.check(ispringSample(),{[id]:'Onest'})
   assert.equal(result.rows.find(r=>r.id===id).selected.family,'Euclid Circular B')
   assert.equal(result.blocked.length,0)
+})
+
+test('chunked two-screen import reuses the checked document and yields progress',async()=>{
+  const api=plugin()
+  const stops=[0,1].map(position=>({position,color:{r:1,g:position,b:0,a:1}}))
+  const root={...sample.root,fills:[{type:'GRADIENT_LINEAR',angle:90,stops}],
+    children:Array(151).fill(sample.root)}
+  const data=JSON.stringify({documents:[{...sample,root},sample]})
+  const inputId=9
+  for(let offset=0;offset<data.length;offset+=4096)
+    await api.send({type:'JSON_PART',inputId,offset,chunk:data.slice(offset,offset+4096)})
+  await api.send({type:'CHECK_FONTS',inputId,length:data.length})
+  assert.deepEqual([...api.messages.at(-1).blocked],[])
+  await api.send({type:'CHECK_FONTS',inputId})
+  assert.equal(api.messages.at(-1).error,undefined)
+  await api.send({type:'RENDER_JSON',inputId:8})
+  assert.equal(api.page.children.length,0)
+  await api.send({type:'RENDER_JSON',inputId})
+  assert.equal(api.page.children.length,2)
+  assert.equal(api.page.children[0].children[0].fills[0].type,'GRADIENT_LINEAR')
+  assert.ok(api.messages.some(m=>m.message?.includes('150')))
+})
+
+test('radial and linear backgrounds import as separate editable paints',async()=>{
+  const api=plugin()
+  const stops=[0,1].map(position=>({position,color:{r:1,g:0,b:0,a:1-position}}))
+  const fills=[{type:'GRADIENT_RADIAL',cx:0.25,cy:0.5,rx:0.25,ry:0.5,stops},
+    {type:'GRADIENT_LINEAR',angle:90,stops}]
+  await api.render({...sample,root:{...sample.root,fills}})
+  const [radial,linear]=api.page.children[0].children[0].fills
+  assert.equal(radial.type,'GRADIENT_RADIAL')
+  assert.deepEqual(JSON.parse(JSON.stringify(radial.gradientTransform)),[[2,0,0],[0,1,0]])
+  assert.equal(linear.type,'GRADIENT_LINEAR')
+  assert.equal(linear.gradientStops[1].color.a,0)
+})
+
+test('gradients go to the design system and are available for the PNG mode',async()=>{
+  const api=plugin()
+  const stops=[0,1].map(position=>({position,color:{r:1,g:0,b:0,a:1-position}}))
+  const fills=[{type:'GRADIENT_LINEAR',angle:100,stops}]
+  const doc={...sample,root:{...sample.root,id:'54',fills}}
+  const preflight=await api.check(doc)
+  assert.equal(preflight.gradients[0].key,'0/54/0')
+  await api.render(doc,undefined,{system:true})
+  assert.equal(api.paints.filter(p=>p.name.includes('/Gradients/')).length,1)
+  assert.ok(api.texts.some(t=>t.characters==='Gradients · 1'))
+})
+
+test('a gradient keeps normal layer blur after cleanup and style extraction',async()=>{
+  const api=plugin()
+  const stops=[0,1].map(position=>({position,color:{r:1,g:0,b:0,a:1-position}}))
+  const gradient={...sample.root,name:'Gradient ::before',fills:[{type:'GRADIENT_LINEAR',angle:268.53,stops}],effects:[{type:'LAYER_BLUR',radius:48}]}
+  await api.render({...sample,root:{...sample.root,children:[gradient]}},undefined,{system:true,clean:true})
+  const layer=api.page.children[0].children[0].children[0]
+  assert.equal(layer.effects[0].type,'LAYER_BLUR')
+  assert.equal(layer.effects[0].blurType,'NORMAL')
+  assert.equal(layer.effects[0].radius,48)
+  assert.equal(layer.fills[0].type,'GRADIENT_LINEAR')
 })

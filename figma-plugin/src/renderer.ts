@@ -33,28 +33,35 @@ async function makeImagePaint(dataUrl: string): Promise<ImagePaint> {
   return { type: 'IMAGE', scaleMode: 'FILL', imageHash: image.hash };
 }
 
-function mapFills(fills: UIFill[], assets: Record<string, string>): Paint[] {
-  return fills
-    .filter(f => {
-      if (f.type === 'SOLID' && f.color) {
-        return f.color.a > 0 && (f.opacity ?? 1) > 0;
-      }
-      return true;
-    })
-    .map(f => {
-      if (f.type === 'SOLID') {
-        return {
-          type: 'SOLID' as const,
-          color: rgba(f.color),
-          opacity: f.color.a * (f.opacity ?? 1),
-        };
-      }
-      if (f.type === 'IMAGE') {
-        // Заполним асинхронно в buildNode
-        return { type: 'SOLID' as const, color: { r: 0.9, g: 0.9, b: 0.9 }, opacity: 1 };
-      }
-      return { type: 'SOLID' as const, color: { r: 1, g: 1, b: 1 }, opacity: 0 };
-    });
+export function mapFills(fills: UIFill[], width:number, height:number): Paint[] {
+  return fills.map(f => {
+    if (f.type === 'SOLID') {
+      return {
+        type: 'SOLID' as const,
+        color: rgba(f.color),
+        opacity: f.color.a * (f.opacity ?? 1),
+      };
+    }
+    if (f.type === 'GRADIENT_RADIAL') {
+      const sx=0.5/f.rx,sy=0.5/f.ry;
+      return {type:'GRADIENT_RADIAL',gradientStops:f.stops,
+        gradientTransform:[[sx,0,0.5-sx*f.cx],[0,sy,0.5-sy*f.cy]]} as GradientPaint;
+    }
+    if (f.type === 'GRADIENT_LINEAR') {
+      // Project normalized frame coordinates onto the CSS gradient line.
+      const rad=(f.angle ?? 180)*Math.PI/180;
+      const x=width*Math.sin(rad), y=-height*Math.cos(rad);
+      const length=Math.abs(x)+Math.abs(y) || 1;
+      const a=x/length,b=y/length;
+      return {type:'GRADIENT_LINEAR',gradientStops:f.stops,
+        gradientTransform:[[a,b,(1-a-b)/2],[-b,a,(1+b-a)/2]]} as GradientPaint;
+    }
+    if (f.type === 'IMAGE') {
+      // Заполним асинхронно в buildNode
+      return { type: 'SOLID' as const, color: { r: 0, g: 0, b: 0 }, opacity: 0 };
+    }
+    return { type: 'SOLID' as const, color: { r: 1, g: 1, b: 1 }, opacity: 0 };
+  });
 }
 
 function mapEffects(effects: UIEffect[]): Effect[] {
@@ -72,6 +79,7 @@ function mapEffects(effects: UIEffect[]): Effect[] {
     }
     return {
       type: e.type,
+      blurType: 'NORMAL',
       radius: e.radius,
       visible: true,
     } as Effect;
@@ -85,11 +93,22 @@ async function buildNode(
   parent: (BaseNode & ChildrenMixin),
   assets: Record<string, string>,
   fontReport: FontLoadReport,
-  counters: { nodes: number }
+  counters: { nodes: number, paints: Map<string,ImagePaint>, gradientImages?:Record<string,string>, index:number }
 ): Promise<SceneNode | null> {
   if (!node.visible) return null;
 
   counters.nodes++;
+  if (counters.nodes % 150 === 0) {
+    figma.ui.postMessage({type:'STATUS',message:`Создано слоёв ${counters.nodes}…`});
+    await new Promise(resolve=>setTimeout(resolve,0));
+  }
+  async function paintFor(ref:string) {
+    const cached=counters.paints.get(ref);
+    if (cached) return cached;
+    const paint=await makeImagePaint(assets[ref]);
+    counters.paints.set(ref,paint);
+    return paint;
+  }
 
   if (node.type === 'VECTOR' && node.svg) {
     try {
@@ -136,6 +155,7 @@ async function buildNode(
       text.letterSpacing = { value: ts.letterSpacing, unit: 'PIXELS' };
     }
 
+    if (ts?.textDecoration) text.textDecoration=ts.textDecoration;
     text.textAlignHorizontal = ts?.textAlignHorizontal || 'LEFT';
     text.textAlignVertical = ts?.textAlignVertical || 'TOP';
 
@@ -179,7 +199,7 @@ async function buildNode(
     const dataUrl = assets[node.imageRef];
     if (dataUrl) {
       try {
-        const paint = await makeImagePaint(dataUrl);
+        const paint = await paintFor(node.imageRef);
         rect.fills = [paint];
       } catch (e) {
         console.warn('Image failed', node.imageRef, e);
@@ -205,17 +225,20 @@ async function buildNode(
   frame.clipsContent = node.clipsContent;
 
   // Fills (с асинхронной подгрузкой картинок)
-  const paints = mapFills(node.fills, assets);
-  frame.fills = paints;
+  const paints = mapFills(node.fills,node.width,node.height);
   for (let i = 0; i < node.fills.length; i++) {
     const f = node.fills[i];
+    const png=counters.gradientImages?.[counters.index+'/'+node.id+'/'+i];
+    if (png && (f.type==='GRADIENT_LINEAR' || f.type==='GRADIENT_RADIAL') && png.startsWith('data:image/png;base64,')) {
+      try { paints[i]=await makeImagePaint(png); } catch { /* Keep the native gradient. */ }
+    }
     if (f.type === 'IMAGE' && assets[f.imageRef]) {
       try {
-        paints[i] = { ...await makeImagePaint(assets[f.imageRef]), scaleMode: f.scaleMode };
-      } catch {}
+        paints[i] = { ...await paintFor(f.imageRef), scaleMode: f.scaleMode };
+      } catch { /* Leave a failed background transparent. */ }
     }
   }
-  frame.fills = paints;
+  frame.fills = paints.filter(p=>p.opacity!==0);
 
   // Strokes
   if (node.strokes.length > 0) {
@@ -306,9 +329,9 @@ function applyLayoutSizing(node: SceneNode, ir: UINode): void {
 
 // ─── Публичный API ───
 
-export async function renderDocument(doc: UIDocument, fontReport:FontLoadReport, previous?: FrameNode): Promise<RenderResult> {
+export async function renderDocument(doc: UIDocument, fontReport:FontLoadReport, previous?: FrameNode, gradientImages?:Record<string,string>, index=0): Promise<RenderResult> {
   const start = Date.now();
-  const counters = { nodes: 0 };
+  const counters = { nodes: 0, paints:new Map<string,ImagePaint>(), gradientImages,index };
 
 
   figma.notify(`⏳ Рендерю ${doc.stats.nodeCount} нод…`);

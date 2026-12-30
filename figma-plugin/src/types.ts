@@ -17,7 +17,8 @@ export interface UIPadding { top: number; right: number; bottom: number; left: n
 export type UIFill =
   | { type: 'SOLID'; color: UIColor; opacity?: number }
   | { type: 'IMAGE'; imageRef: string; scaleMode: 'FILL' | 'FIT' }
-  | { type: 'GRADIENT_LINEAR'; stops: Array<{ position: number; color: UIColor }> };
+  | { type: 'GRADIENT_RADIAL'; cx:number; cy:number; rx:number; ry:number; stops: Array<{ position: number; color: UIColor }> }
+  | { type: 'GRADIENT_LINEAR'; angle?: number; stops: Array<{ position: number; color: UIColor }> };
 
 export interface UIStroke {
   type: 'SOLID';
@@ -38,6 +39,7 @@ export interface UITextStyle {
   fontSize: number;
   lineHeight: { unit: 'PIXELS' | 'PERCENT' | 'AUTO'; value?: number };
   letterSpacing: number;
+  textDecoration?: 'UNDERLINE';
   textAlignHorizontal: TextAlignH;
   textAlignVertical: TextAlignV;
 }
